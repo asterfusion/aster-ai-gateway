@@ -42,7 +42,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-IMAGES="${IMAGES:-api7/aisix}"
+IMAGES="${IMAGES:-asterfusion/aster-ai-gateway}"
 NOTARY_IMAGE="${NOTARY_IMAGE:-api7/notary}"
 MAIN_KEEP="${MAIN_KEEP:-3}"
 CI_TEST_MAX_AGE_DAYS="${CI_TEST_MAX_AGE_DAYS:-3}"

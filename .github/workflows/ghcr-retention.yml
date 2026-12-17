@@ -1,6 +1,6 @@
 name: ghcr retention
 
-# Retention for the images docker-image.yml pushes to ghcr.io/api7/aisix and
+# Retention for the images docker-image.yml pushes to ghcr.io/asterfusion/aster-ai-gateway and
 # for their cosign signatures in the shared ghcr.io/api7/notary package: keep
 # the three newest main builds (versions tagged only sha-* / dev) and the one
 # carrying dev, delete ci-test-* images after three days, their untagged

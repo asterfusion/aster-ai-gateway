@@ -7,11 +7,11 @@
 # architecture natively on its own runner with a persistent cargo cache.
 #
 # Build a local image of the current checkout (thin-LTO profile, no PGO):
-#   scripts/build-local-image.sh            # -> aisix:local-<sha7>
+#   scripts/build-local-image.sh            # -> aster-ai-gateway:local-<sha7>
 #
 # Run, standalone (mount your own config):
 #   docker run --rm -v $(pwd)/config.example.yaml:/etc/aisix/config.yaml \
-#     aisix:local-<sha7>
+#     aster-ai-gateway:local-<sha7>
 #
 # Run, managed (connected to AISIX Enterprise or AISIX Cloud with env-var overrides):
 #   docker run --rm \
@@ -22,7 +22,7 @@
 #     -e AISIX_MANAGED__CP_KEY_PEM \
 #     -e AISIX_MANAGED__CP_CA_PEM \
 #     -v aisix-mtls:/var/lib/aisix \
-#     aisix:local-<sha7>
+#     aster-ai-gateway:local-<sha7>
 # The volume preserves the materialized mTLS bundle and gateway identity across
 # container restarts.
 

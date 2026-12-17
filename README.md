@@ -104,7 +104,7 @@ docker run -d --name aisix \
   -v "$(pwd)/resources.yaml:/etc/aisix/resources.yaml:ro" \
   -e OPENAI_API_KEY -e CALLER_API_KEY_SHA256 \
   -p 3000:3000 -p 127.0.0.1:9090:9090 \
-  ghcr.io/api7/aisix:latest        # proxy → :3000, metrics + status → :9090
+  ghcr.io/asterfusion/aster-ai-gateway:latest       # proxy → :3000, metrics + status → :9090
 #                                  ^ the metrics/status listener is unauthenticated;
 #                                    keep it on loopback or a private network
 ```

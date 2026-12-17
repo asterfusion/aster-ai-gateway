@@ -50,13 +50,13 @@ jobs:
           # there is no :X.Y or :X abbreviation — and docker-image.yml moves
           # :latest for stable releases only, so a -rc draft must not advertise
           # a `latest` tag that never points at it.
-          PKG="https://github.com/orgs/api7/packages/container/package/aisix"
+          PKG="https://github.com/orgs/asterfusion/packages/container/package/aster-ai-gateway"
           case "$TAG" in
             *-*)
-              ROLLING="Other image tags and the \`docker.io/api7/aisix\` mirror for private/offline deployments are listed on the [package page]($PKG)."
+              ROLLING="Other image tags are listed on the [package page]($PKG)."
               ;;
             *)
-              ROLLING="The rolling \`latest\` tag and the \`docker.io/api7/aisix\` mirror for private/offline deployments are listed on the [package page]($PKG)."
+              ROLLING="The rolling \`latest\` tag and the other image tags are listed on the [package page]($PKG)."
               ;;
           esac
 
