@@ -4,10 +4,10 @@
 set -euo pipefail
 VERSION=$(git -C /app describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 VERSION=${VERSION:-0.10.0}
-echo "extracting aisix ${VERSION} from ghcr.io/api7/aisix"
-TOKEN=$(curl -fsSL "https://ghcr.io/token?scope=repository:api7/aisix:pull&service=ghcr.io" | python -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+echo "extracting aisix ${VERSION} from ghcr.io/asterfusion/aster-ai-gateway"
+TOKEN=$(curl -fsSL "https://ghcr.io/token?scope=repository:asterfusion/aster-ai-gateway:pull&service=ghcr.io" | python -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
-manifest() { curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" "https://ghcr.io/v2/api7/aisix/manifests/$1"; }
+manifest() { curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" "https://ghcr.io/v2/asterfusion/aster-ai-gateway/manifests/$1"; }
 
 # Published tags are multi-arch indexes, and GHCR serves the index whatever
 # the Accept header asks for — so resolve this sandbox's architecture to the
@@ -34,7 +34,7 @@ if [ -n "$SUB" ]; then
 fi
 DIGESTS=$(printf '%s' "$MANIFEST" | python -c 'import sys,json;[print(l["digest"]) for l in reversed(json.load(sys.stdin)["layers"])]')
 for D in $DIGESTS; do
-  curl -fsSL -H "Authorization: Bearer $TOKEN" "https://ghcr.io/v2/api7/aisix/blobs/$D" -o /tmp/layer.tgz
+  curl -fsSL -H "Authorization: Bearer $TOKEN" "https://ghcr.io/v2/asterfusion/aster-ai-gateway/blobs/$D" -o /tmp/layer.tgz
   ENTRY=$(tar -tzf /tmp/layer.tgz 2>/dev/null | grep -E '(^|/)usr/local/bin/aisix$' | head -1 || true)
   if [ -n "$ENTRY" ]; then
     mkdir -p /tmp/x && tar -xzf /tmp/layer.tgz -C /tmp/x "$ENTRY"

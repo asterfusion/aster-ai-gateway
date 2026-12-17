@@ -12,11 +12,12 @@ git push origin vX.Y.Z
 Pushing the tag triggers two workflows:
 
 - **`docker-image.yml`** builds and publishes
-  `ghcr.io/api7/aisix:X.Y.Z` (plus `:sha-<short>`, and `:latest` when
+  `ghcr.io/asterfusion/aster-ai-gateway:X.Y.Z` (plus `:sha-<short>`, and `:latest` when
   `X.Y.Z` is the highest stable tag — an older line's patch leaves it; a version
   tag is published in full only, with no `:X.Y` or `:X` abbreviation),
-  mirrors the release tag to `docker.io/api7/aisix` for private/offline
-  deployments, signs the images with cosign, and stamps the version into the
+  optionally mirrors the release tag to Docker Hub and signs the images with
+  cosign (both off unless the `DOCKERHUB_MIRROR` / `COSIGN_SIGN` repository
+  variables are `true`), and stamps the version into the
   binary so a running gateway self-reports `X.Y.Z` (`--version`, `Server`
   header) and `X.Y.Z+sha-<short>` in its managed-mode heartbeat. Every tag
   is a `linux/amd64` + `linux/arm64` manifest list: one native runner per
@@ -47,7 +48,7 @@ command runs the image, so read the other architecture's from a host of that
 architecture):
 
 ```bash
-docker run --rm --entrypoint cat ghcr.io/api7/aisix:X.Y.Z \
+docker run --rm --entrypoint cat ghcr.io/asterfusion/aster-ai-gateway:X.Y.Z \
   /usr/local/share/aisix/pgo-verified.json
 ```
 
