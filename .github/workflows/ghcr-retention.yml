@@ -52,11 +52,32 @@ jobs:
           persist-credentials: false
       - name: Check retry and failure handling against a stubbed API
         run: scripts/ghcr-retention-test.sh
+      # On a new fork the image package may not exist until the first push to
+      # main; the dry run would then fail with 404. Skip it only on pull
+      # requests and only when the package is really missing (HTTP 404).
+      # Any other status still runs the dry run, so real errors surface.
+      - name: Check whether the image package exists
+        id: package
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/orgs/asterfusion/packages/container/aster-ai-gateway") || status=000
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "ghcr.io/asterfusion/aster-ai-gateway: HTTP $status"
       - name: List versions past retention
+        if: steps.package.outputs.status != '404'
         env:
           GH_TOKEN: ${{ github.token }}
           MAX_DELETES: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.max_deletes) || '' }}
         run: scripts/ghcr-retention.sh --dry-run
+      - name: Notice that the image package is not published yet
+        if: github.event_name == 'pull_request' && steps.package.outputs.status == '404'
+        run: |
+          echo "::notice::ghcr.io/asterfusion/aster-ai-gateway has not been published yet (HTTP 404), so the live retention dry run is skipped on this pull request. It runs normally once the first image is pushed."
 
   cleanup:
     name: delete versions past retention
