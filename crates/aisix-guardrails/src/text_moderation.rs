@@ -393,6 +393,7 @@ impl Guardrail for TextModerationGuardrail {
                 overlap_chars: self.window_overlap_size as usize,
                 max_buffer_bytes: self.max_buffer_bytes as usize,
                 on_exceeded_fail_open: self.on_buffer_exceeded == "fail_open",
+                hold_tail: false,
             },
         }
     }
@@ -546,10 +547,11 @@ mod tests {
                 overlap_chars: 256,
                 max_buffer_bytes: 262_144,
                 on_exceeded_fail_open: false,
+                hold_tail: false,
             }
         );
-        // Window mode carries the row's cap + on_exceeded policy too, for a
-        // relay that holds the whole response.
+        // Window mode carries the row's cap + on_exceeded policy too, for
+        // what a relay releasing by window still holds.
         let mut gw = build("http://unused", true);
         gw.max_buffer_bytes = 1000;
         gw.on_buffer_exceeded = "fail_open".to_owned();

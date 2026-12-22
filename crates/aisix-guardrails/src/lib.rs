@@ -42,6 +42,7 @@ mod pii;
 mod presidio;
 #[cfg(feature = "azure-content-safety")]
 mod prompt_shield;
+mod rewrite;
 mod semantic;
 #[cfg(feature = "azure-content-safety")]
 mod text_moderation;
@@ -472,6 +473,7 @@ pub use pii::{builtin_rule, PiiAction, PiiGuardrail, PiiRule, BUILTIN_DETECTORS}
 pub use presidio::PresidioGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use prompt_shield::PromptShieldGuardrail;
+pub use rewrite::{align_rewrite, RewriteSpan};
 pub use semantic::SemanticGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use text_moderation::TextModerationGuardrail;
@@ -631,14 +633,25 @@ pub enum StreamOutputPolicy {
     EndOfStreamCheck,
     /// Sliding window: release a window of content only after it scans
     /// clean; `overlap_chars` is carried between windows so a span split
-    /// across a boundary is still caught. A relay that cannot release by
-    /// window holds the whole response instead, under `max_buffer_bytes`
-    /// and `on_exceeded_fail_open` exactly as [`Self::BufferFull`] does.
+    /// across a boundary is still caught. `max_buffer_bytes` and
+    /// `on_exceeded_fail_open` bound the tool-call text a relay keeps for the
+    /// window scans, and — under `hold_tail`, or with a member that rewrites
+    /// its window — what the relay still holds; a passthrough route bounds
+    /// everything it holds.
+    ///
+    /// `hold_tail` is set when a member must not release part of a match
+    /// before the match is decided (`kind: pii`, which also masks): a
+    /// relay releasing by window then releases each channel only up to
+    /// [`Guardrail::stream_release_point`], holds the rest — scanned again
+    /// with the next window — and holds tool-call arguments until the
+    /// response ends, all under `max_buffer_bytes`. Without it the overlap
+    /// is scan context only and has already been released.
     Window {
         size_chars: usize,
         overlap_chars: usize,
         max_buffer_bytes: usize,
         on_exceeded_fail_open: bool,
+        hold_tail: bool,
     },
     /// Hold the whole response; scan once; release all or block.
     /// `max_buffer_bytes` caps the model-generated content held (assistant
@@ -659,8 +672,8 @@ impl StreamOutputPolicy {
         !matches!(self, StreamOutputPolicy::EndOfStreamCheck)
     }
 
-    /// The cap on held content and the overflow policy past it, for a relay
-    /// that holds the whole response; `None` when the policy holds nothing.
+    /// The cap on held content and the overflow policy past it; `None` when
+    /// the policy holds nothing.
     pub fn hold_cap(&self) -> Option<(usize, bool)> {
         match *self {
             StreamOutputPolicy::EndOfStreamCheck => None,
@@ -709,7 +722,9 @@ impl StreamOutputPolicy {
 
     /// Pick the stricter of two policies (used to fold a chain into one).
     /// Higher rank wins; ties break toward the tighter parameters
-    /// (smaller window). The hold cap folds within the winning rank only:
+    /// (smaller window). A relay releasing by window scans each member on
+    /// its own window instead ([`Guardrail::stream_window_members`]); the
+    /// folded window serves the members that only observe. The hold cap folds within the winning rank only:
     /// the smaller cap, and fail-closed unless every member of that rank
     /// fails open. A `buffer_full` member therefore sets the chain's cap on
     /// its own, and a `window` member's cap binds only a chain whose holding
@@ -724,11 +739,13 @@ impl StreamOutputPolicy {
                     Window {
                         size_chars: a,
                         overlap_chars: oa,
+                        hold_tail: ha,
                         ..
                     },
                     Window {
                         size_chars: b,
                         overlap_chars: ob,
+                        hold_tail: hb,
                         ..
                     },
                 ) => Window {
@@ -736,12 +753,49 @@ impl StreamOutputPolicy {
                     overlap_chars: (*oa).max(*ob),
                     max_buffer_bytes: usize::MAX,
                     on_exceeded_fail_open: true,
+                    hold_tail: *ha || *hb,
                 },
                 _ => self.clone(),
             },
         };
         winner.with_cap_of(&self).with_cap_of(&other)
     }
+}
+
+/// One output member of a chain whose streamed output is released by window
+/// ([`StreamOutputPolicy::Window`]), as [`Guardrail::stream_window_members`]
+/// hands it out: the member as a guardrail of its own, and the window it
+/// scans on.
+#[derive(Clone)]
+pub struct StreamWindowMember {
+    /// Checks only this member, reporting and attributing as the chain does.
+    pub guardrail: std::sync::Arc<dyn Guardrail>,
+    pub size_chars: usize,
+    pub overlap_chars: usize,
+    pub vouch: WindowVouch,
+}
+
+/// How far a [`StreamWindowMember`] vouches for the text it scanned clean.
+/// A relay releases only text every vouching member has vouched for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowVouch {
+    /// Vouches for nothing and is not waited for: a member that never
+    /// refuses a stream (`enforcement_mode: monitor`). It scans on its own
+    /// window ([`Guardrail::stream_observe_window`]), or on the window the
+    /// chain's members fold to when it has none.
+    Observes,
+    /// Vouches for all it scanned clean.
+    Scanned,
+    /// Vouches up to its [`Guardrail::stream_release_point`] within what it
+    /// scanned clean (the `hold_tail` members).
+    ReleasePoint,
+    /// Scans through [`Guardrail::moderate_output_window`], whose masks the
+    /// relay writes back into the text it holds, and vouches for what it
+    /// scanned short of its trailing `overlap_chars`, which it scans again
+    /// with its next window: everything it scans is still held, so its mask
+    /// reaches the client in place of the original
+    /// ([`Guardrail::rewrites_stream_window`]).
+    Rewrites,
 }
 
 /// Default whole-response hold-back cap for output guardrails that don't
@@ -892,6 +946,55 @@ pub trait Guardrail: Send + Sync + 'static {
             max_buffer_bytes: DEFAULT_STREAM_OUTPUT_BUFFER_BYTES,
             on_exceeded_fail_open: false,
         }
+    }
+
+    /// For a streamed-output window that scanned clean under a `hold_tail`
+    /// [`StreamOutputPolicy::Window`]: the byte offset in `text` — one
+    /// output channel's text, ending at the newest character received —
+    /// up to which it may be released, at most `upto` (a char boundary).
+    /// Text past it stays held: it could still be part of a match that
+    /// more text would complete. Releasing `text[..offset]` and masking it
+    /// on its own must give the same result as masking it as part of the
+    /// whole. Default: `upto`, nothing held.
+    fn stream_release_point(&self, _text: &str, upto: usize) -> usize {
+        upto
+    }
+
+    /// The output members a relay releasing by window scans, each on its own
+    /// window; empty unless [`Self::stream_output_policy`] is a
+    /// [`StreamOutputPolicy::Window`]. Only [`GuardrailChain`] has members, so
+    /// the default is empty and a relay treats the guardrail as its own only
+    /// member.
+    fn stream_window_members(&self) -> Vec<StreamWindowMember> {
+        Vec::new()
+    }
+
+    /// The window an observe-only member (`enforcement_mode: monitor`)
+    /// scans on as a [`WindowVouch::Observes`] member: its own configured
+    /// `window_size` / `window_overlap_size`, when it has them. `None`
+    /// observes on the window the chain's members fold to.
+    fn stream_observe_window(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Whether, as a [`StreamOutputPolicy::Window`] member, this guardrail
+    /// masks a window's text through [`Self::moderate_output_window`]
+    /// ([`WindowVouch::Rewrites`]) instead of only deciding on it.
+    fn rewrites_stream_window(&self) -> bool {
+        false
+    }
+
+    /// [`Self::moderate_output_segments`] over one window of a streamed
+    /// response whose text the relay still holds, so a mask is written back
+    /// in place of the original. `stream_id` is the same on every window of
+    /// one response (empty when the upstream gave none). Every rewritten
+    /// segment must align with the one given ([`align_rewrite`]):
+    /// [`GuardrailChain`] blocks one that does not, and refuses a mask with
+    /// a slot count other than the segments', rather than release the
+    /// original.
+    async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
+        let _ = stream_id;
+        self.moderate_output_segments(texts).await
     }
 
     /// Record that a held-back stream outgrew the effective
@@ -1543,6 +1646,7 @@ mod tests {
             overlap_chars: 10,
             max_buffer_bytes: cap,
             on_exceeded_fail_open: open,
+            hold_tail: false,
         };
         let full = |cap, open| StreamOutputPolicy::BufferFull {
             max_buffer_bytes: cap,
