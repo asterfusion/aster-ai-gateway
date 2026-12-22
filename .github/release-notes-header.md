@@ -10,7 +10,7 @@ New to AISIX? Get the gateway running and route your first LLM request in minute
 Pull the container image from the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/api7/aisix:__VERSION__
+docker pull ghcr.io/asterfusion/aster-ai-gateway:__VERSION__
 ```
 
 __ROLLING_TAGS__

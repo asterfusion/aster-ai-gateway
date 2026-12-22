@@ -66,7 +66,15 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: api7/aisix
+  IMAGE_NAME: asterfusion/aster-ai-gateway
+  # Fork (asterfusion/aster-ai-gateway): the upstream Docker Hub mirror (api7
+  # org, DOCKER_* secrets) and cosign signing into <registry>/api7/notary rely
+  # on api7-owned secrets and packages, so both are off here unless a
+  # repository variable opts in (Settings -> Variables -> Actions):
+  #   DOCKERHUB_MIRROR=true  mirror release tags to secrets.DOCKER_REGISTRY
+  #   COSIGN_SIGN=true       keyless-sign the pushed manifest lists
+  DOCKERHUB_MIRROR: ${{ vars.DOCKERHUB_MIRROR == 'true' }}
+  COSIGN_SIGN: ${{ vars.COSIGN_SIGN == 'true' }}
 
 permissions:
   contents: read
@@ -226,7 +234,7 @@ jobs:
       # Docker Hub org for private/offline deployments (#789). dev / sha
       # builds stay GHCR-only.
       - name: Log in to Docker Hub
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_MIRROR == 'true'
         uses: docker/login-action@v4.8.0
         with:
           registry: ${{ secrets.DOCKER_REGISTRY }}
@@ -241,7 +249,7 @@ jobs:
           # second line resolves to an empty string (ignored) otherwise.
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-            ${{ startsWith(github.ref, 'refs/tags/v') && format('{0}/{1}', secrets.DOCKER_REGISTRY, env.IMAGE_NAME) || '' }}
+            ${{ startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_MIRROR == 'true' && format('{0}/{1}', secrets.DOCKER_REGISTRY, env.IMAGE_NAME) || '' }}
           # A version tag publishes the full version only — no
           # {{major}}.{{minor}} / {{major}} abbreviations, see the tag strategy
           # at the top. `latest` is not decided here: the merge job adds it
@@ -257,7 +265,7 @@ jobs:
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' && steps.shortsha.outputs.scratch != 'true' }}
             type=raw,value=ci-test-${{ steps.shortsha.outputs.value }},enable=${{ steps.shortsha.outputs.scratch == 'true' }}
           labels: |
-            org.opencontainers.image.title=aisix
+            org.opencontainers.image.title=aster-ai-gateway
             org.opencontainers.image.description=AISIX gateway — Rust-native AI gateway
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
@@ -274,7 +282,11 @@ jobs:
           set -eu
           repos="${REGISTRY}/${IMAGE_NAME}"
           case "$GITHUB_REF" in
-            refs/tags/v*) repos="${repos},${DOCKER_REGISTRY}/${IMAGE_NAME}" ;;
+            refs/tags/v*)
+              if [ "$DOCKERHUB_MIRROR" = true ]; then
+                repos="${repos},${DOCKER_REGISTRY}/${IMAGE_NAME}"
+              fi
+              ;;
           esac
           echo "value=$repos" >> "$GITHUB_OUTPUT"
 
@@ -624,7 +636,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Docker Hub
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_MIRROR == 'true'
         uses: docker/login-action@v4.8.0
         with:
           registry: ${{ secrets.DOCKER_REGISTRY }}
@@ -668,6 +680,7 @@ jobs:
           fi
 
       - name: Install cosign
+        if: env.COSIGN_SIGN == 'true'
         uses: sigstore/cosign-installer@v3.9.1
 
       # Group the tag set by repository and create one manifest list per
@@ -715,6 +728,10 @@ jobs:
             echo "${repo} -> ${digest}"
             echo "${repo} ${digest}" >> "$RUNNER_TEMP/index-digests.txt"
           done
+          if [ "$COSIGN_SIGN" != true ]; then
+            echo "cosign signing skipped: repository variable COSIGN_SIGN is not true"
+            exit 0
+          fi
           while read -r -u 3 repo digest; do
             registry="${repo%%/*}"
             echo "Signing ${repo}@${digest} (notary: ${registry}/api7/notary)"
