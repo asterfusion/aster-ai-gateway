@@ -266,7 +266,7 @@ jobs:
             type=raw,value=ci-test-${{ steps.shortsha.outputs.value }},enable=${{ steps.shortsha.outputs.scratch == 'true' }}
           labels: |
             org.opencontainers.image.title=aster-ai-gateway
-            org.opencontainers.image.description=AISIX gateway — Rust-native AI gateway
+            org.opencontainers.image.description=Aster AI Gateway - Open Source Rust-native AI gateway | 星融元 AI 网关 - 开源企业AI统一接入与治理平台
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
 
