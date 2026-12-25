@@ -10,7 +10,7 @@
 use aisix_core::resource::ResourceEntry;
 use aisix_core::{
     A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
-    PassthroughRoute, ProviderKey,
+    PassthroughRoute, ProviderKey, RateLimitPolicy, Team,
 };
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -71,6 +71,17 @@ pub trait ConfigStore: Send + Sync + 'static {
     async fn list_passthrough_routes(
         &self,
     ) -> Result<Vec<ResourceEntry<PassthroughRoute>>, StoreError>;
+
+    async fn get_team(&self, id: &str) -> Result<Option<ResourceEntry<Team>>, StoreError>;
+    async fn list_teams(&self) -> Result<Vec<ResourceEntry<Team>>, StoreError>;
+
+    async fn get_rate_limit_policy(
+        &self,
+        id: &str,
+    ) -> Result<Option<ResourceEntry<RateLimitPolicy>>, StoreError>;
+    async fn list_rate_limit_policies(
+        &self,
+    ) -> Result<Vec<ResourceEntry<RateLimitPolicy>>, StoreError>;
 }
 
 /// In-memory store. Thread-safe via DashMap; mainly used by tests, but
@@ -86,6 +97,8 @@ pub struct InMemoryStore {
     mcp_servers: DashMap<String, ResourceEntry<McpServer>>,
     a2a_agents: DashMap<String, ResourceEntry<A2aAgent>>,
     passthrough_routes: DashMap<String, ResourceEntry<PassthroughRoute>>,
+    teams: DashMap<String, ResourceEntry<Team>>,
+    rate_limit_policies: DashMap<String, ResourceEntry<RateLimitPolicy>>,
 }
 
 impl InMemoryStore {
@@ -192,6 +205,27 @@ impl ConfigStore for InMemoryStore {
         &self,
     ) -> Result<Vec<ResourceEntry<PassthroughRoute>>, StoreError> {
         Ok(self.passthrough_routes.iter().map(|r| r.clone()).collect())
+    }
+
+    async fn get_team(&self, id: &str) -> Result<Option<ResourceEntry<Team>>, StoreError> {
+        Ok(self.teams.get(id).map(|r| r.clone()))
+    }
+
+    async fn list_teams(&self) -> Result<Vec<ResourceEntry<Team>>, StoreError> {
+        Ok(self.teams.iter().map(|r| r.clone()).collect())
+    }
+
+    async fn get_rate_limit_policy(
+        &self,
+        id: &str,
+    ) -> Result<Option<ResourceEntry<RateLimitPolicy>>, StoreError> {
+        Ok(self.rate_limit_policies.get(id).map(|r| r.clone()))
+    }
+
+    async fn list_rate_limit_policies(
+        &self,
+    ) -> Result<Vec<ResourceEntry<RateLimitPolicy>>, StoreError> {
+        Ok(self.rate_limit_policies.iter().map(|r| r.clone()).collect())
     }
 }
 
