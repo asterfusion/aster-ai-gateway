@@ -134,3 +134,55 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn is_env_ref(value: &str) -> bool {
     value.contains("${")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_rejects_empty_multi_and_non_mapping_roots() {
+        assert!(parse_raw("").is_err());
+        assert!(parse_raw("---\na: 1\n---\nb: 2\n").is_err());
+        assert!(parse_raw("models: [unterminated").is_err());
+        let mut scalar = parse_raw("just-a-string\n").unwrap();
+        assert!(root_hash_mut(&mut scalar).is_err());
+        let mut root = parse_raw("models: not-a-list\n").unwrap();
+        assert!(kind_entries_mut(&mut root, "models").is_err());
+        let mut root = parse_raw("models: null\n").unwrap();
+        assert!(kind_entries_mut(&mut root, "models").unwrap().is_empty());
+        let mut root = parse_raw("_format_version: \"2\"\n").unwrap();
+        assert!(kind_entries_mut(&mut root, "teams").unwrap().is_empty());
+    }
+
+    #[test]
+    fn yaml_json_round_trip_covers_scalar_shapes() {
+        let value = json!({
+            "n": null,
+            "b": true,
+            "i": 3,
+            "f": 1.5,
+            "s": "x",
+            "a": [1, "y"],
+            "o": {"k": "v"}
+        });
+        let yaml = json_to_yaml(&value);
+        let back = yaml_to_json_raw(&yaml);
+        assert_eq!(back["b"], true);
+        assert_eq!(back["i"], 3);
+        assert_eq!(back["s"], "x");
+        assert_eq!(yaml_to_json_raw(&Yaml::BadValue), Value::Null);
+        assert_eq!(yaml_to_json_raw(&Yaml::Alias(1)), Value::Null);
+        assert_eq!(
+            yaml_to_json_raw(&Yaml::Real("not-a-float".into())),
+            Value::String("not-a-float".into())
+        );
+        let emitted = emit_raw(&yaml).unwrap();
+        assert!(emitted.ends_with('\n'));
+        assert!(entry_id(&Yaml::String("x".into())).is_none());
+        assert!(entry_id(&Yaml::Hash(Hash::new())).is_none());
+        assert_eq!(sha256_hex(b"abc").len(), 64);
+        assert!(is_env_ref("${OPENAI_API_KEY}"));
+        assert!(!is_env_ref("sk-literal"));
+    }
+}

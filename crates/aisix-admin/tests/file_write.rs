@@ -437,6 +437,197 @@ async fn concurrent_file_edit_returns_409() {
 }
 
 #[tokio::test]
+async fn read_update_and_delete_cover_teams_models_and_policies() {
+    let fx = Fixture::new();
+
+    let resp = run(
+        fx.state.clone(),
+        auth_req("GET", &format!("/admin/v1/models/{MODEL_ID}"), None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "PUT",
+            &format!("/admin/v1/models/{MODEL_ID}"),
+            Some(json!({
+                "display_name": "gpt-4o",
+                "provider": "openai",
+                "model_name": "gpt-4o-mini",
+                "provider_key_id": PK_ID
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(fx.disk().contains("gpt-4o-mini"));
+
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "POST",
+            "/admin/v1/models",
+            Some(json!({
+                "id": MODEL_ID,
+                "display_name": "other",
+                "provider": "openai",
+                "model_name": "x",
+                "provider_key_id": PK_ID
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    let resp = run(
+        fx.state.clone(),
+        auth_req("POST", "/admin/v1/teams", Some(json!({"name": "platform"}))),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let team_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+    let resp = run(fx.state.clone(), auth_req("GET", "/admin/v1/teams", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await.as_array().unwrap().len(), 1);
+    let resp = run(
+        fx.state.clone(),
+        auth_req("GET", &format!("/admin/v1/teams/{team_id}"), None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "PUT",
+            &format!("/admin/v1/teams/{team_id}"),
+            Some(json!({"name": "platform-renamed"})),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = run(
+        fx.state.clone(),
+        auth_req("GET", &format!("/admin/v1/teams/{team_id}/api_keys"), None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_json(resp).await.as_array().unwrap().is_empty());
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "POST",
+            "/admin/v1/teams/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/api_keys",
+            Some(json!({"allowed_models": ["gpt-4o"]})),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "POST",
+            "/admin/v1/rate_limit_policies",
+            Some(json!({
+                "name": "model-rpm",
+                "scope": "model",
+                "scope_ref": MODEL_ID,
+                "window": "minute",
+                "max_requests": 30
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "{:?}",
+        body_json(resp).await
+    );
+    let policy_id = {
+        let listed = body_json(
+            run(
+                fx.state.clone(),
+                auth_req(
+                    "GET",
+                    &format!("/admin/v1/rate_limit_policies?scope=model&scope_ref={MODEL_ID}"),
+                    None,
+                ),
+            )
+            .await,
+        )
+        .await;
+        listed[0]["id"].as_str().unwrap().to_string()
+    };
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "GET",
+            &format!("/admin/v1/rate_limit_policies/{policy_id}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "PUT",
+            &format!("/admin/v1/rate_limit_policies/{policy_id}"),
+            Some(json!({
+                "name": "model-rpm",
+                "scope": "model",
+                "scope_ref": MODEL_ID,
+                "window": "minute",
+                "max_requests": 40
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = run(
+        fx.state.clone(),
+        auth_req("DELETE", &format!("/admin/v1/models/{MODEL_ID}"), None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "DELETE",
+            &format!("/admin/v1/rate_limit_policies/{policy_id}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = run(
+        fx.state.clone(),
+        auth_req("DELETE", &format!("/admin/v1/teams/{team_id}"), None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "GET",
+            "/admin/v1/models/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = run(
+        fx.state.clone(),
+        auth_req("POST", "/admin/v1/teams", Some(json!("nope"))),
+    )
+    .await;
+    assert!(resp.status().is_client_error());
+}
+
+#[tokio::test]
 async fn create_rejects_client_supplied_key_hash() {
     let fx = Fixture::new();
     let resp = run(

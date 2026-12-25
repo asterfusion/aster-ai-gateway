@@ -142,3 +142,40 @@ pub fn mask_secret(value: &str) -> String {
         MASKED_SECRET.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn uuid_and_body_helpers_reject_bad_input() {
+        assert!(canonical_uuid("not-a-uuid").is_err());
+        assert!(canonical_uuid("0B6F3C1E-2F0A-4C5E-9D55-7D1A8B0C2E11").is_err());
+        assert_eq!(
+            canonical_uuid("0b6f3c1e-2f0a-4c5e-9d55-7d1a8b0c2e11").unwrap(),
+            "0b6f3c1e-2f0a-4c5e-9d55-7d1a8b0c2e11"
+        );
+        let mut body = json!({"id": 1});
+        assert!(take_request_id(&mut body).is_err());
+        let mut body = json!({"name": "x"});
+        assert!(Uuid::parse_str(&take_request_id(&mut body).unwrap()).is_ok());
+        assert!(parse_body(b"{").is_err());
+        assert_eq!(mask_secret("${VAR}"), "${VAR}");
+        assert_eq!(mask_secret("secret"), MASKED_SECRET);
+        let key = generate_plaintext_key();
+        assert!(key.starts_with("sk-"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::IF_MATCH,
+            HeaderValue::from_static("\"deadbeef\""),
+        );
+        assert!(check_if_match(&headers, &json!({"a": 1})).is_err());
+        let etag = etag_for(&json!({"a": 1}));
+        headers.insert(
+            axum::http::header::IF_MATCH,
+            HeaderValue::from_str(etag.trim_matches('"')).unwrap(),
+        );
+        assert!(check_if_match(&headers, &json!({"a": 1})).is_ok());
+    }
+}

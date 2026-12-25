@@ -56,3 +56,24 @@ impl AdminWriteBackend for UnsupportedWriteBackend {
         Err(AdminError::Conflict(self.reason.to_string()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsupported_backend_rejects_writes_and_has_no_raw_secret() {
+        let backend = UnsupportedWriteBackend {
+            reason: "etcd mode",
+        };
+        let err = backend
+            .apply(ResourceChange::Delete {
+                kind: "models",
+                id: "m".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AdminError::Conflict(_)));
+        assert!(backend.raw_provider_api_key("pk").is_none());
+    }
+}

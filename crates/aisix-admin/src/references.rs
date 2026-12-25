@@ -730,3 +730,490 @@ pub fn missing_policy_targets(snapshot: &AisixSnapshot, policy: &Value) -> Vec<S
     }
     missing
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aisix_core::models::{
+        Budget, CachePolicy, ClaimMapping, Guardrail, GuardrailAttachment, McpAuthSettings,
+        PassthroughRoute,
+    };
+    use aisix_core::resource::ResourceEntry;
+    use aisix_core::{ApiKey, Model, ProviderKey, RateLimitPolicy, Team};
+    use serde_json::json;
+
+    const PK: &str = "pk-1";
+    const MODEL: &str = "model-1";
+    const TEAM: &str = "team-1";
+    const KEY: &str = "key-1";
+
+    fn insert<T: aisix_core::resource::Resource>(
+        table: &aisix_core::snapshot::ResourceTable<T>,
+        id: &str,
+        value: T,
+    ) {
+        table.insert(ResourceEntry::new(id, value, 1));
+    }
+
+    fn model(name: &str, extra: Value) -> Model {
+        let mut doc = json!({
+            "display_name": name,
+            "provider": "openai",
+            "model_name": name,
+            "provider_key_id": PK,
+        });
+        if let (Some(base), Some(extra)) = (doc.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(doc.clone()).unwrap_or_else(|e| panic!("{name}: {e}; {doc}"))
+    }
+
+    fn snapshot() -> AisixSnapshot {
+        let snap = AisixSnapshot::new();
+        insert(
+            &snap.provider_keys,
+            PK,
+            serde_json::from_value::<ProviderKey>(json!({
+                "display_name": "openai",
+                "provider": "openai",
+                "api_key": "sk-test"
+            }))
+            .unwrap(),
+        );
+        insert(&snap.models, MODEL, model("gpt-4o", json!({})));
+        insert(
+            &snap.teams,
+            TEAM,
+            serde_json::from_value::<Team>(json!({"name": "ai"})).unwrap(),
+        );
+        insert(
+            &snap.apikeys,
+            KEY,
+            serde_json::from_value::<ApiKey>(json!({
+                "key_hash": "hash-1",
+                "display_name": "agent",
+                "team_id": TEAM,
+                "allowed_models": ["gpt-*"]
+            }))
+            .unwrap(),
+        );
+        snap
+    }
+
+    #[test]
+    fn existence_helpers_and_empty_referrer_label() {
+        let snap = snapshot();
+        assert!(provider_key_exists(&snap, PK));
+        assert!(!provider_key_exists(&snap, "missing"));
+        assert!(team_exists(&snap, TEAM));
+        assert!(api_key_exists(&snap, KEY));
+        assert!(model_target_exists(&snap, Some(MODEL), None));
+        assert!(model_target_exists(&snap, None, Some("gpt-4o")));
+        assert!(!model_target_exists(&snap, Some("nope"), None));
+        assert!(!model_target_exists(&snap, None, Some("nope")));
+        assert!(model_target_exists(&snap, Some(""), Some("")));
+        assert_eq!(model_name_by_id(&snap, MODEL).as_deref(), Some("gpt-4o"));
+        assert_eq!(model_id_by_name(&snap, "gpt-4o").as_deref(), Some(MODEL));
+
+        let unnamed = Referrer {
+            kind: "models",
+            id: "m".into(),
+            name: String::new(),
+            field: "provider_key_id".into(),
+        };
+        let msg = format_referrers("provider_keys", PK, &[unnamed]);
+        assert!(msg.contains("models m"));
+        assert!(!msg.contains("()"));
+    }
+
+    #[test]
+    fn missing_model_targets_reports_each_broken_reference() {
+        let snap = snapshot();
+        let missing = missing_model_targets(
+            &snap,
+            &json!({
+                "provider_key_id": "pk-missing",
+                "routing": {"targets": [{"model": "nope"}, {"model_id": "nope-id"}]},
+                "ensemble": {
+                    "panel": [{"model": "nope"}],
+                    "judge": {"model_id": "nope-id"}
+                },
+                "semantic": {
+                    "classifier": {
+                        "provider_key_id": "pk-missing",
+                        "model_id": "nope-id",
+                        "on_failure": {"target_id": "nope-id"}
+                    },
+                    "routes": [{"target": "nope"}, {"target_id": "nope-id"}],
+                    "default": "nope",
+                    "embedding_model": "nope",
+                    "on_embedding_failure": {"target_id": "nope-id"}
+                }
+            }),
+        );
+        assert!(missing.len() >= 10, "{missing:?}");
+        assert!(missing_model_targets(&snap, &json!({"provider_key_id": PK})).is_empty());
+        assert!(missing_model_targets(
+            &snap,
+            &json!({"semantic": {"default_id": MODEL, "embedding_model_id": MODEL}})
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn referrers_cover_provider_model_team_and_api_key() {
+        let snap = snapshot();
+        insert(
+            &snap.models,
+            "router",
+            model(
+                "router",
+                json!({
+                    "provider_key_id": null,
+                    "routing": {"targets": [{"model_id": MODEL}, {"model": "gpt-4o"}]}
+                }),
+            ),
+        );
+        insert(
+            &snap.models,
+            "ensemble",
+            model(
+                "ensemble",
+                json!({
+                    "provider_key_id": null,
+                    "ensemble": {
+                        "panel": [{"model_id": MODEL}, {"model": "gpt-4o"}],
+                        "judge": {"model": "gpt-4o"}
+                    }
+                }),
+            ),
+        );
+        insert(
+            &snap.models,
+            "semantic",
+            model(
+                "semantic",
+                json!({
+                    "provider_key_id": null,
+                    "semantic": {
+                        "classifier": {
+                            "type": "jev",
+                            "provider_key_id": PK,
+                            "model_id": MODEL,
+                            "on_failure": {"target_id": MODEL}
+                        },
+                        "routes": [{"name": "chat", "target_id": MODEL}, {"name": "named", "target": "gpt-4o"}],
+                        "default_id": MODEL,
+                        "embedding_model_id": MODEL,
+                        "on_embedding_failure": {"target_id": MODEL}
+                    }
+                }),
+            ),
+        );
+        insert(
+            &snap.models,
+            "semantic-named",
+            model(
+                "semantic-named",
+                json!({
+                    "provider_key_id": null,
+                    "semantic": {
+                        "routes": [{"name": "chat", "target": "other"}],
+                        "default": "gpt-4o",
+                        "embedding_model": "gpt-4o"
+                    }
+                }),
+            ),
+        );
+        insert(
+            &snap.passthrough_routes,
+            "route-1",
+            serde_json::from_value::<PassthroughRoute>(json!({
+                "name": "openai-pass",
+                "path_prefix": "/passthrough/openai",
+                "target_url": "https://api.openai.com",
+                "provider_key_id": PK,
+                "anonymous_key_id": KEY
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.budgets,
+            "budget-pk",
+            serde_json::from_value::<Budget>(json!({
+                "scope": "provider_key",
+                "scope_ref": PK,
+                "period": "month"
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.budgets,
+            "budget-team",
+            serde_json::from_value::<Budget>(json!({
+                "scope": "team",
+                "scope_ref": TEAM,
+                "period": "month"
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.budgets,
+            "budget-key",
+            serde_json::from_value::<Budget>(json!({
+                "scope": "api_key",
+                "scope_ref": KEY,
+                "period": "month",
+                "conditional": {
+                    "conditions": [
+                        {"dimension": "team", "operator": "==", "value": TEAM},
+                        {"dimension": "api_key", "operator": "==", "value": KEY}
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.rate_limit_policies,
+            "policy-model",
+            serde_json::from_value::<RateLimitPolicy>(json!({
+                "name": "model-rpm",
+                "scope": "model",
+                "scope_ref": MODEL,
+                "window": "minute",
+                "max_requests": 10
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.rate_limit_policies,
+            "policy-cond",
+            serde_json::from_value::<RateLimitPolicy>(json!({
+                "name": "cond",
+                "conditions": [
+                    {"logic": "or", "children": [
+                        {"dimension": "team", "operator": "in", "value": [TEAM]},
+                        {"dimension": "api_key", "operator": "==", "value": KEY}
+                    ]}
+                ],
+                "limits": {"rpm": 10}
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.rate_limit_policies,
+            "policy-team",
+            serde_json::from_value::<RateLimitPolicy>(json!({
+                "name": "team-rpm",
+                "scope": "team_member",
+                "scope_ref": TEAM,
+                "window": "minute",
+                "max_requests": 10
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.cache_policies,
+            "cache-model",
+            serde_json::from_value::<CachePolicy>(json!({
+                "name": "by-id",
+                "applies_to_model_id": MODEL,
+                "semantic": {"embedding_model_id": MODEL, "threshold": 0.9}
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.cache_policies,
+            "cache-name",
+            serde_json::from_value::<CachePolicy>(json!({
+                "name": "by-name",
+                "applies_to": "model:gpt-4o",
+                "semantic": {"embedding_model": "gpt-4o", "threshold": 0.9}
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.cache_policies,
+            "cache-key",
+            serde_json::from_value::<CachePolicy>(json!({
+                "name": "by-key",
+                "applies_to": "api_key:key-1"
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.guardrails,
+            "guard-id",
+            serde_json::from_value::<Guardrail>(json!({
+                "name": "semantic-id",
+                "kind": "semantic",
+                "embedding_model_id": MODEL,
+                "deny_examples": ["secret"],
+                "deny_threshold": 0.8
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.guardrails,
+            "guard-name",
+            serde_json::from_value::<Guardrail>(json!({
+                "name": "semantic-name",
+                "kind": "semantic",
+                "embedding_model": "gpt-4o",
+                "deny_examples": ["secret"],
+                "deny_threshold": 0.8
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.guardrail_attachments,
+            "att-model",
+            serde_json::from_value::<GuardrailAttachment>(json!({
+                "guardrail_id": "guard-id",
+                "scope_type": "model",
+                "scope_id": MODEL,
+                "priority": 1,
+                "exclusion": {"scope_type": "model", "scope_id": MODEL}
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.guardrail_attachments,
+            "att-key",
+            serde_json::from_value::<GuardrailAttachment>(json!({
+                "guardrail_id": "guard-id",
+                "scope_type": "api_key",
+                "scope_id": KEY,
+                "priority": 1
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.claim_mappings,
+            "claim-1",
+            serde_json::from_value::<ClaimMapping>(json!({
+                "name": "map",
+                "jwt_provider": "corp",
+                "match": [{"claim": "sub", "op": "exact", "values": ["u1"]}],
+                "resolve": {"api_key_id": KEY}
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.mcp_auth_settings,
+            "mcp-1",
+            serde_json::from_value::<McpAuthSettings>(json!({
+                "anonymous": {
+                    "api_key_id": KEY,
+                    "source_cidrs": ["127.0.0.1/32"],
+                    "servers": ["docs"]
+                }
+            }))
+            .unwrap(),
+        );
+        insert(
+            &snap.apikeys,
+            "key-ids",
+            serde_json::from_value::<ApiKey>(json!({
+                "key_hash": "hash-2",
+                "allowed_model_ids": [MODEL]
+            }))
+            .unwrap(),
+        );
+
+        let pk = referrers_of_provider_key(&snap, PK);
+        assert!(pk.iter().any(|r| r.field == "provider_key_id"));
+        assert!(pk
+            .iter()
+            .any(|r| r.field == "semantic.classifier.provider_key_id"));
+        assert!(pk.iter().any(|r| r.kind == "passthrough_routes"));
+        assert!(pk.iter().any(|r| r.kind == "budgets"));
+
+        let models = referrers_of_model(&snap, MODEL, "gpt-4o");
+        for field in [
+            "routing.targets[0]",
+            "ensemble.panel[0]",
+            "ensemble.judge",
+            "semantic.routes[0]",
+            "semantic.default",
+            "semantic.embedding_model",
+            "semantic.on_embedding_failure.target_id",
+            "semantic.classifier.model_id",
+            "semantic.classifier.on_failure.target_id",
+            "allowed_model_ids",
+            "allowed_models",
+            "applies_to_model_id",
+            "applies_to",
+            "scope_id",
+            "exclusion.scope_id",
+            "embedding_model",
+        ] {
+            assert!(
+                models.iter().any(|r| r.field == field),
+                "missing {field} in {models:?}"
+            );
+        }
+        let names = name_referrers_of_model(&snap, "gpt-4o");
+        assert!(names.iter().any(|r| r.field == "allowed_models"));
+        assert!(!names.iter().any(|r| r.field == "allowed_model_ids"));
+
+        let teams = referrers_of_team(&snap, TEAM);
+        assert!(teams.iter().any(|r| r.kind == "api_keys"));
+        assert!(teams.iter().any(|r| r.kind == "rate_limit_policies"));
+        assert!(teams.iter().any(|r| r.kind == "budgets"));
+
+        let keys = referrers_of_api_key(&snap, KEY);
+        for kind in [
+            "claim_mappings",
+            "mcp_auth_settings",
+            "passthrough_routes",
+            "cache_policies",
+            "rate_limit_policies",
+            "guardrail_attachments",
+            "budgets",
+        ] {
+            assert!(keys.iter().any(|r| r.kind == kind), "missing {kind}");
+        }
+
+        assert!(
+            missing_api_key_targets(
+                &snap,
+                &json!({"team_id": "missing", "allowed_model_ids": ["missing"]})
+            )
+            .len()
+                == 2
+        );
+        assert!(missing_api_key_targets(&snap, &json!({"team_id": TEAM})).is_empty());
+        assert_eq!(
+            missing_policy_targets(&snap, &json!({"scope": "api_key", "scope_ref": "nope"})).len(),
+            1
+        );
+        assert_eq!(
+            missing_policy_targets(&snap, &json!({"scope": "model", "scope_ref": "nope"})).len(),
+            1
+        );
+        assert_eq!(
+            missing_policy_targets(&snap, &json!({"scope": "team", "scope_ref": "nope"})).len(),
+            1
+        );
+        assert!(
+            missing_policy_targets(&snap, &json!({"scope": "member", "scope_ref": "marvin"}))
+                .is_empty()
+        );
+        assert!(json_mentions_model(
+            &json!(["x", {"embedding_model": "gpt-4o"}]),
+            "",
+            "gpt-4o"
+        ));
+        assert!(!json_mentions_model(&json!(1), MODEL, "gpt-4o"));
+        assert!(policy_refs_id(
+            &json!({"conditions": [{"dimension": "model", "value": MODEL}]}),
+            "model",
+            MODEL
+        )
+        .is_some());
+        assert!(policy_refs_id(&json!({"conditions": "nope"}), "model", MODEL).is_none());
+    }
+}
