@@ -350,6 +350,10 @@ pub struct FileConfigProvider {
     /// which ends the process.
     #[cfg(unix)]
     hup: Arc<std::sync::Mutex<Option<tokio::signal::unix::Signal>>>,
+    /// In-process reload trigger, equivalent to SIGHUP. Admin writes
+    /// notify this so the supervisor re-reads the file without an
+    /// external signal.
+    reload: Arc<tokio::sync::Notify>,
 }
 
 impl FileConfigProvider {
@@ -372,7 +376,14 @@ impl FileConfigProvider {
             status: None,
             #[cfg(unix)]
             hup: Arc::new(std::sync::Mutex::new(hup)),
+            reload: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Ask the watch loop to re-read the file, the same way SIGHUP does.
+    pub fn request_reload(&self) {
+        self.reload.notify_waiters();
+        self.reload.notify_one();
     }
 
     /// Where a failed SIGHUP reload is reported: the supervisor's own
@@ -392,6 +403,7 @@ impl FileConfigProvider {
             status: None,
             #[cfg(unix)]
             hup: Arc::default(),
+            reload: Arc::clone(&self.reload),
         }
     }
 
@@ -528,7 +540,10 @@ impl ConfigProvider for FileConfigProvider {
             let reader = self.clone();
             let stream = futures::stream::unfold((hup, reader), |(mut hup, reader)| async move {
                 loop {
-                    hup.recv().await?;
+                    tokio::select! {
+                        _ = hup.recv() => {}
+                        _ = reader.reload.notified() => {}
+                    }
                     match reader.read_blocking().await {
                         Ok((entries, revision)) => {
                             let event = WatchEvent::Resync {
@@ -544,7 +559,25 @@ impl ConfigProvider for FileConfigProvider {
             Ok(Box::new(Box::pin(stream)))
         }
         #[cfg(not(unix))]
-        Ok(Box::new(futures::stream::pending()))
+        {
+            let reader = self.clone();
+            let stream = futures::stream::unfold(reader, |reader| async move {
+                loop {
+                    reader.reload.notified().await;
+                    match reader.read_blocking().await {
+                        Ok((entries, revision)) => {
+                            let event = WatchEvent::Resync {
+                                entries: Arc::new(entries),
+                                revision,
+                            };
+                            return Some((Ok(event), reader));
+                        }
+                        Err(report) => reader.report_failure(&report),
+                    }
+                }
+            });
+            Ok(Box::new(Box::pin(stream)))
+        }
     }
 }
 

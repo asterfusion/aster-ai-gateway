@@ -27,6 +27,12 @@ async-trait.workspace = true
 dashmap.workspace = true
 etcd-client.workspace = true
 aisix-obs = { path = "../aisix-obs" }
+yaml-rust2.workspace = true
+uuid.workspace = true
+rand.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
@@ -34,3 +40,4 @@ aisix-gateway = { path = "../aisix-gateway" }
 aisix-provider-openai = { path = "../aisix-provider-openai" }
 aisix-core = { path = "../aisix-core" }
 wiremock.workspace = true
+tempfile.workspace = true

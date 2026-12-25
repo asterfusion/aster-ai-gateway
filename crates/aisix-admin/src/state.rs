@@ -17,6 +17,7 @@ use axum::Router;
 use std::sync::Arc;
 
 use crate::store::ConfigStore;
+use crate::write_backend::AdminWriteBackend;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -42,6 +43,9 @@ pub struct AdminState {
     /// goes through the full proxy middleware stack (auth, rate-limit, bridge)
     /// without an additional network hop.
     pub proxy_router: Option<Router>,
+    /// File-mode write backend. `None` means writes answer 409 (etcd
+    /// standalone, or a test store with no file behind it).
+    pub write_backend: Option<Arc<dyn AdminWriteBackend>>,
 }
 
 impl AdminState {
@@ -59,7 +63,15 @@ impl AdminState {
             watch_status: None,
             livez_state: Arc::new(LivezState::new()),
             proxy_router: None,
+            write_backend: None,
         }
+    }
+
+    /// Attach the file-mode write backend. Without it, Admin writes
+    /// answer 409.
+    pub fn with_write_backend(mut self, backend: Arc<dyn AdminWriteBackend>) -> Self {
+        self.write_backend = Some(backend);
+        self
     }
 
     /// Attach the watch supervisor's freshness status. When set, the
