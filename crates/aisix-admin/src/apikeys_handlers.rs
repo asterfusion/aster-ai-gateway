@@ -49,10 +49,24 @@ pub struct PublicApiKey {
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_name: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tags: aisix_core::models::Tags,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_access: Option<aisix_core::models::McpAccess>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_rate_limits:
+        Option<std::collections::BTreeMap<String, aisix_core::models::McpRateLimit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_rate_limits_by_id:
+        Option<std::collections::BTreeMap<String, aisix_core::models::McpRateLimit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_agents: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_routes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -71,8 +85,14 @@ impl From<ApiKey> for PublicApiKey {
             team_id: value.team_id,
             user_id: value.user_id,
             user_name: value.user_name,
+            tags: value.tags,
+            jwt_subject: value.jwt_subject,
+            jwt_provider: value.jwt_provider,
             mcp_access: value.mcp_access,
+            mcp_rate_limits: value.mcp_rate_limits,
+            mcp_rate_limits_by_id: value.mcp_rate_limits_by_id,
             allowed_agents: value.allowed_agents,
+            allowed_routes: value.allowed_routes,
             expires_at: value.expires_at,
             disabled: value.disabled,
         }

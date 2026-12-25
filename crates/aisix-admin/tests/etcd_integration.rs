@@ -162,8 +162,13 @@ async fn direct_write_read_round_trip(
     // The served value may add defaults, but every written field must come
     // back with the content that was written.
     for (field, written) in payload.as_object().expect("payload object") {
+        let expected = if kind == "provider_keys" && field == "api_key" {
+            &json!("***")
+        } else {
+            written
+        };
         assert_eq!(
-            &got["value"][field], written,
+            &got["value"][field], expected,
             "GET {item_uri} field {field}: {got}"
         );
     }

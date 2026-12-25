@@ -17,7 +17,7 @@ use crate::error::AdminError;
 use crate::state::AdminState;
 use crate::write_ops::{
     apply_delete, apply_put, check_if_match, created_response, mask_secret, parse_body,
-    take_request_id, with_etag, MASKED_SECRET,
+    take_request_id, MASKED_SECRET,
 };
 
 fn mask_entry(
@@ -56,7 +56,9 @@ pub async fn get_provider_key(
         .get_provider_key(&id)
         .await?
         .ok_or(AdminError::NotFound)?;
-    Ok(with_etag(&mask_entry(&state, entry)))
+    let etag = crate::write_ops::etag_for(&entry.value);
+    let masked = mask_entry(&state, entry);
+    Ok(crate::write_ops::json_with_etag(masked, etag))
 }
 
 fn display_name_taken(
@@ -148,9 +150,13 @@ pub async fn update_provider_key(
         .snapshot
         .provider_keys
         .get_by_id(&id)
-        .map(|e| mask_entry(&state, (*e).clone()))
+        .map(|e| (*e).clone())
         .ok_or(AdminError::NotFound)?;
-    Ok(with_etag(&entry))
+    let etag = crate::write_ops::etag_for(&entry.value);
+    Ok(crate::write_ops::json_with_etag(
+        mask_entry(&state, entry),
+        etag,
+    ))
 }
 
 pub async fn delete_provider_key(

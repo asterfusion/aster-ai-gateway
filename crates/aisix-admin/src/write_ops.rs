@@ -86,7 +86,11 @@ pub fn created_response<T: Serialize>(location: String, body: T) -> Response {
 
 pub fn with_etag<T: Serialize>(entry: &ResourceEntry<T>) -> Response {
     let etag = etag_for(&entry.value);
-    let mut response = Json(entry).into_response();
+    json_with_etag(entry, etag)
+}
+
+pub fn json_with_etag<T: Serialize>(body: T, etag: String) -> Response {
+    let mut response = Json(body).into_response();
     if let Ok(value) = HeaderValue::from_str(&etag) {
         response
             .headers_mut()

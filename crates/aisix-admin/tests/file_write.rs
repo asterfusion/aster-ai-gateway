@@ -148,20 +148,34 @@ async fn provider_key_crud_masks_secrets_and_preserves_env_refs() {
         "users entries must be kept"
     );
 
-    let resp = run(
+    let get_created = run(
         fx.state.clone(),
-        auth_req(
-            "PUT",
-            &format!("/admin/v1/provider_keys/{new_id}"),
-            Some(json!({
+        auth_req("GET", &format!("/admin/v1/provider_keys/{new_id}"), None),
+    )
+    .await;
+    let etag = get_created
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/admin/v1/provider_keys/{new_id}"))
+        .header("authorization", format!("Bearer {ADMIN_KEY}"))
+        .header("content-type", "application/json")
+        .header("if-match", etag)
+        .body(Body::from(
+            json!({
                 "display_name": "vllm-109",
                 "provider": "openai",
                 "api_base": "http://10.230.0.109:18100/v1",
                 "api_key": "***"
-            })),
-        ),
-    )
-    .await;
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = run(fx.state.clone(), req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(fx.disk().contains("literal-secret"));
 
@@ -239,6 +253,48 @@ async fn teams_and_api_keys_round_trip_with_filters_and_rotate() {
     assert_eq!(created["value"]["team_id"], team_id);
     assert_eq!(created["value"]["user_id"], "marvin");
     assert_eq!(created["value"]["display_name"], "cursor-agent");
+
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "POST",
+            "/admin/v1/api_keys",
+            Some(json!({
+                "display_name": "jwt-key",
+                "allowed_models": ["gpt-4o"],
+                "jwt_subject": "user-1",
+                "jwt_provider": "corp",
+                "tags": {"department": "rnd"},
+                "allowed_routes": ["chat"]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let jwt_created = body_json(resp).await;
+    let jwt_id = jwt_created["id"].as_str().unwrap().to_string();
+    let resp = run(
+        fx.state.clone(),
+        auth_req("GET", &format!("/admin/v1/api_keys/{jwt_id}"), None),
+    )
+    .await;
+    let got = body_json(resp).await;
+    assert_eq!(got["value"]["jwt_subject"], "user-1");
+    assert_eq!(got["value"]["tags"]["department"], "rnd");
+    let mut put_body = got["value"].clone();
+    put_body["display_name"] = json!("jwt-key-renamed");
+    let resp = run(
+        fx.state.clone(),
+        auth_req(
+            "PUT",
+            &format!("/admin/v1/api_keys/{jwt_id}"),
+            Some(put_body),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(fx.disk().contains("user-1"));
+    assert!(fx.disk().contains("department"));
     let key_id = created["id"].as_str().unwrap().to_string();
 
     let resp = run(
