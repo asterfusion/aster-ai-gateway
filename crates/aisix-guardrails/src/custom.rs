@@ -492,7 +492,11 @@ impl CustomGuardrail {
                     }
                 }
             })
-            .await;
+            .await
+            .map_err(|e| {
+                tracing::error!(guardrail_name = %self.row_name, error = %e, "custom guardrail job failed");
+                ScriptFailure::Engine
+            })?;
 
         match raw? {
             None => Ok(ScriptOutcome::NotExported),

@@ -22,7 +22,7 @@
 use aisix_core::resource::ResourceEntry;
 use aisix_core::{
     A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
-    PassthroughRoute, ProviderKey,
+    PassthroughRoute, ProviderKey, RateLimitPolicy, Team,
 };
 use aisix_etcd::{kv_client, CallError, LazyEtcdClient};
 use etcd_client::GetOptions;
@@ -43,6 +43,8 @@ pub const OBSERVABILITY_EXPORTERS_SUBKEY: &str = "observability_exporters";
 pub const MCP_SERVERS_SUBKEY: &str = "mcp_servers";
 pub const A2A_AGENTS_SUBKEY: &str = "a2a_agents";
 pub const PASSTHROUGH_ROUTES_SUBKEY: &str = "passthrough_routes";
+pub const TEAMS_SUBKEY: &str = "teams";
+pub const RATE_LIMIT_POLICIES_SUBKEY: &str = "rate_limit_policies";
 
 pub struct EtcdConfigStore {
     /// The connection, dialled on the first read that needs it. Its KV
@@ -379,6 +381,45 @@ impl ConfigStore for EtcdConfigStore {
     ) -> Result<Vec<ResourceEntry<PassthroughRoute>>, StoreError> {
         Ok(self
             .list_range::<PassthroughRoute>(PASSTHROUGH_ROUTES_SUBKEY)
+            .await?
+            .into_iter()
+            .map(|(id, v, rev)| ResourceEntry::new(id, v, rev))
+            .collect())
+    }
+
+    async fn get_team(&self, id: &str) -> Result<Option<ResourceEntry<Team>>, StoreError> {
+        let key = self.key_for(TEAMS_SUBKEY, id);
+        Ok(self
+            .get_one::<Team>(&key)
+            .await?
+            .map(|(v, rev)| ResourceEntry::new(id, v, rev)))
+    }
+
+    async fn list_teams(&self) -> Result<Vec<ResourceEntry<Team>>, StoreError> {
+        Ok(self
+            .list_range::<Team>(TEAMS_SUBKEY)
+            .await?
+            .into_iter()
+            .map(|(id, v, rev)| ResourceEntry::new(id, v, rev))
+            .collect())
+    }
+
+    async fn get_rate_limit_policy(
+        &self,
+        id: &str,
+    ) -> Result<Option<ResourceEntry<RateLimitPolicy>>, StoreError> {
+        let key = self.key_for(RATE_LIMIT_POLICIES_SUBKEY, id);
+        Ok(self
+            .get_one::<RateLimitPolicy>(&key)
+            .await?
+            .map(|(v, rev)| ResourceEntry::new(id, v, rev)))
+    }
+
+    async fn list_rate_limit_policies(
+        &self,
+    ) -> Result<Vec<ResourceEntry<RateLimitPolicy>>, StoreError> {
+        Ok(self
+            .list_range::<RateLimitPolicy>(RATE_LIMIT_POLICIES_SUBKEY)
             .await?
             .into_iter()
             .map(|(id, v, rev)| ResourceEntry::new(id, v, rev))

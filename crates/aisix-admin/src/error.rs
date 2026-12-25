@@ -22,6 +22,12 @@ pub enum AdminError {
     Unauthorized,
     #[error("resource not found")]
     NotFound,
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    Schema(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("store error: {0}")]
     Store(String),
 }
@@ -31,6 +37,8 @@ impl AdminError {
         match self {
             AdminError::Unauthorized => StatusCode::UNAUTHORIZED,
             AdminError::NotFound => StatusCode::NOT_FOUND,
+            AdminError::BadRequest(_) | AdminError::Schema(_) => StatusCode::BAD_REQUEST,
+            AdminError::Conflict(_) => StatusCode::CONFLICT,
             AdminError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -60,6 +68,18 @@ mod tests {
     fn status_codes_match_spec_admin_envelope_rules() {
         assert_eq!(AdminError::Unauthorized.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(AdminError::NotFound.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            AdminError::BadRequest("bad".into()).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            AdminError::Schema("schema".into()).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            AdminError::Conflict("conflict".into()).status(),
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             AdminError::Store("boom".into()).status(),
             StatusCode::INTERNAL_SERVER_ERROR,

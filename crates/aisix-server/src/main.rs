@@ -81,7 +81,10 @@ mod managed_bundle;
 mod proxy_protocol;
 mod telemetry;
 
-use aisix_admin::{AdminState, ConfigStore, EtcdConfigStore, FileManagedStore};
+use aisix_admin::{
+    file_write_backend, AdminState, ConfigStore, EtcdConfigStore, FileManagedStore,
+    UnsupportedWriteBackend,
+};
 use aisix_cache::{Cache, MemoryCache};
 use aisix_core::models::Adapter;
 use aisix_core::{
@@ -750,6 +753,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // slot closes that gap: applies before the registry exists (the boot
     // load) report into nothing, every later one lands.
     let metrics_slot: Arc<std::sync::OnceLock<Arc<Metrics>>> = Arc::new(std::sync::OnceLock::new());
+    let mut file_reloader: Option<aisix_etcd::FileConfigProvider> = None;
     let (snapshot_handle, supervisor, watch_task, admin_client, config_status) =
         if let Some(path) = &file_source_path {
             // FILE MODE: the file is a channel into the same supervisor
@@ -762,6 +766,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("cannot install the SIGHUP handler: {e}"))?
                     .with_status(config_status.clone()),
             );
+            file_reloader = Some((*provider).clone());
             let passive = Arc::new(provider.passive());
             let observed = Arc::clone(&metrics_slot);
             let supervisor = Arc::new(
@@ -1417,8 +1422,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     //
     // Which store backs the admin surface depends on the resource
     // source: etcd standalone reads the etcd store; file mode reads a
-    // view of the file-loaded snapshot. The admin resource surface is
-    // read-only — writes were removed with the Admin API write path.
+    // view of the file-loaded snapshot. File mode also wires a write
+    // backend so Admin POST/PUT/DELETE persist to `resources.yaml`.
     let admin_store: Option<Arc<dyn ConfigStore>> = match (admin_client, &file_source_path) {
         (Some((client, prefix, request_timeout)), _) => Some(Arc::new(EtcdConfigStore::new(
             client,
@@ -1455,6 +1460,19 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // Share the proxy router so the playground endpoint can forward
             // requests in-process without an extra network hop.
             .with_proxy_router(proxy_router.clone());
+        if let (Some(path), Some(reloader)) = (&file_source_path, file_reloader.clone()) {
+            admin_state = admin_state.with_write_backend(file_write_backend(
+                path,
+                snapshot_handle.clone(),
+                Some(reloader),
+            ));
+        } else {
+            admin_state = admin_state.with_write_backend(std::sync::Arc::new(
+                UnsupportedWriteBackend {
+                    reason: "admin writes are only supported in standalone file mode; this deployment loads resources from etcd",
+                },
+            ));
+        }
         if let Some(supervisor) = supervisor.as_ref() {
             // Share the supervisor's freshness state so /admin/v1/health
             // exposes etcd watch staleness — without this, a wedged

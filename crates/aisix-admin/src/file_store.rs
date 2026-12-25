@@ -15,7 +15,7 @@ use aisix_core::resource::ResourceEntry;
 use aisix_core::snapshot::{ResourceTable, SnapshotHandle};
 use aisix_core::{
     A2aAgent, AisixSnapshot, ApiKey, CachePolicy, Guardrail, McpServer, Model,
-    ObservabilityExporter, PassthroughRoute, ProviderKey,
+    ObservabilityExporter, PassthroughRoute, ProviderKey, RateLimitPolicy, Team,
 };
 
 use crate::store::{ConfigStore, StoreError};
@@ -79,6 +79,8 @@ impl_file_managed_store! {
     { McpServer, mcp_servers, get_mcp_server, list_mcp_servers }
     { A2aAgent, a2a_agents, get_a2a_agent, list_a2a_agents }
     { PassthroughRoute, passthrough_routes, get_passthrough_route, list_passthrough_routes }
+    { Team, teams, get_team, list_teams }
+    { RateLimitPolicy, rate_limit_policies, get_rate_limit_policy, list_rate_limit_policies }
 }
 
 #[cfg(test)]

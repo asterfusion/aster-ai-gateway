@@ -162,8 +162,13 @@ async fn direct_write_read_round_trip(
     // The served value may add defaults, but every written field must come
     // back with the content that was written.
     for (field, written) in payload.as_object().expect("payload object") {
+        let expected = if kind == "provider_keys" && field == "api_key" {
+            &json!("***")
+        } else {
+            written
+        };
         assert_eq!(
-            &got["value"][field], written,
+            &got["value"][field], expected,
             "GET {item_uri} field {field}: {got}"
         );
     }
@@ -422,8 +427,8 @@ async fn a2a_agents_round_trip_through_real_etcd() {
 // ─────────────────────────── Removed write path ───────────────────────────
 
 /// The write contract holds against the real etcd-backed store too:
-/// resource writes answer 405 (`Allow: GET`), rotate is 404, and
-/// nothing lands in etcd.
+/// resource writes answer 409 because this phase only persists to a
+/// resources file, and nothing lands in etcd.
 #[tokio::test]
 async fn admin_writes_are_refused_against_real_etcd() {
     let Some(url) = etcd_url() else {
@@ -452,29 +457,21 @@ async fn admin_writes_are_refused_against_real_etcd() {
             Some(payload.clone())
         };
         let resp = app.oneshot(auth_req(method, uri, body)).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::METHOD_NOT_ALLOWED,
-            "{method} {uri}"
-        );
-        let allow = resp
-            .headers()
-            .get(axum::http::header::ALLOW)
-            .and_then(|v| v.to_str().ok())
-            .expect("Allow header");
-        assert!(allow.contains("GET"), "{method} {uri} Allow: {allow}");
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{method} {uri}");
     }
 
-    // GET discriminates route absence from unknown-id: a surviving
-    // POST-only rotate route would answer GET with 405, not 404.
-    for method in ["POST", "GET"] {
-        let app = build_router(state.clone());
-        let resp = app
-            .oneshot(auth_req(method, "/admin/v1/api_keys/any-id/rotate", None))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} rotate");
-    }
+    let app = build_router(state.clone());
+    let resp = app
+        .oneshot(auth_req("POST", "/admin/v1/api_keys/any-id/rotate", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "POST rotate");
+    let app = build_router(state.clone());
+    let resp = app
+        .oneshot(auth_req("GET", "/admin/v1/api_keys/any-id/rotate", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "GET rotate");
 
     // Nothing was written.
     let resp = client

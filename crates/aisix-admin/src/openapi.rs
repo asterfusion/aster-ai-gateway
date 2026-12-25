@@ -38,7 +38,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
   "info": {
     "title": "AISIX OSS Admin API",
     "version": "dev",
-    "description": "The AISIX OSS Admin API is an optional operational interface for inspecting a directly operated open-source AISIX gateway. Its resource-management routes are read-only: they list loaded models, caller API keys, provider credentials, guardrails, MCP servers, A2A agents, cache policies, and observability exporters, and report per-model upstream health. The same listener provides a playground that forwards test completion requests through the gateway.\n\nConfigure resources declaratively through a `resources_file` (`resources.yaml`, reloaded on SIGHUP) or direct etcd writes. The API does not create, update, or delete resources. See the resources file reference at https://docs.api7.ai/ai-gateway/reference/resources-file.\n\nGateways connected to AISIX Enterprise or AISIX Cloud do not expose this listener. Configure them through the corresponding control plane."
+    "description": "The AISIX OSS Admin API is an optional operational interface for inspecting and, in standalone file mode, managing a directly operated open-source AISIX gateway. Resource-management routes list loaded models, caller API keys, provider credentials, teams, rate-limit policies, guardrails, MCP servers, A2A agents, cache policies, and observability exporters, and report per-model upstream health. In standalone file mode, when the Admin listener is enabled, the API can create, update, and delete provider keys, models, teams, caller API keys, and rate-limit policies; deleting a resource that is still referenced returns 409 Conflict. Standalone etcd mode currently answers those writes with 409. The same listener provides a playground that forwards test completion requests through the gateway.\n\nResources can also be configured declaratively through a `resources_file` (`resources.yaml`, reloaded on SIGHUP) or direct etcd writes. See the resources file reference at https://docs.api7.ai/ai-gateway/reference/resources-file.\n\nGateways connected to AISIX Enterprise or AISIX Cloud do not expose this listener. Configure them through the corresponding control plane."
   },
   "paths": {
     "/livez": {
@@ -72,7 +72,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Health"
         ],
-        "description": "Process liveness: should this instance be restarted? Answers 200 whenever it answers at all, including throughout a graceful drain \u2014 draining is deliberate work, and restarting an instance that is finishing the requests it accepted would kill exactly those. Use /readyz for traffic eligibility (readiness), which is what reports the drain."
+        "description": "Process liveness: should this instance be restarted? Answers 200 whenever it answers at all, including throughout a graceful drain — draining is deliberate work, and restarting an instance that is finishing the requests it accepted would kill exactly those. Use /readyz for traffic eligibility (readiness), which is what reports the drain."
       }
     },
     "/readyz": {
@@ -116,7 +116,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Health"
         ],
-        "description": "Traffic eligibility (readiness): 200 when the instance can serve, 503 while draining or before the first config apply. Stays 200 for as long as the instance keeps serving that configuration, however long ago the last config event was \u2014 see /admin/v1/health and /status/config for configuration freshness. Distinct from /livez (process liveness)."
+        "description": "Traffic eligibility (readiness): 200 when the instance can serve, 503 while draining or before the first config apply. Stays 200 for as long as the instance keeps serving that configuration, however long ago the last config event was — see /admin/v1/health and /status/config for configuration freshness. Distinct from /livez (process liveness)."
       }
     },
     "/admin/openapi.json": {
@@ -206,6 +206,84 @@ const OPENAPI_JSON_BASE: &str = r##"{
           "Models"
         ],
         "description": "List all configured model resources."
+      },
+      "post": {
+        "summary": "Create Model",
+        "tags": [
+          "Models"
+        ],
+        "description": "Create a model. `provider_key_id` and other model targets must already exist. Duplicate `display_name` returns 409.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Model"
+              }
+            }
+          },
+          "description": "Create a model. `provider_key_id` and other model targets must already exist. Duplicate `display_name` returns 409."
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "description": "URL of the created resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/models/{id}": {
@@ -269,6 +347,145 @@ const OPENAPI_JSON_BASE: &str = r##"{
           "Models"
         ],
         "description": "Get a model resource by ID."
+      },
+      "put": {
+        "summary": "Replace Model",
+        "tags": [
+          "Models"
+        ],
+        "description": "Replace a model. Renaming `display_name` while other resources still refer to the old name returns 409.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Model"
+              }
+            }
+          },
+          "description": "Replace a model. Renaming `display_name` while other resources still refer to the old name returns 409."
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelEntry"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Model",
+        "tags": [
+          "Models"
+        ],
+        "description": "Delete a model. Returns 409 if another resource still references it.",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Resource is still referenced, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/models/status": {
@@ -356,7 +573,113 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Caller API Keys"
         ],
-        "description": "List caller API keys with plaintext credentials redacted."
+        "description": "List caller API keys with plaintext credentials redacted.",
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Return only keys whose `team_id` equals this value.",
+            "example": "2c4e6a80-1b3d-4f59-9a7b-0c1d2e3f4a5b"
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Return only keys whose `user_id` equals this value.",
+            "example": "marvin"
+          }
+        ]
+      },
+      "post": {
+        "summary": "Create Caller API Key",
+        "tags": [
+          "Caller API Keys"
+        ],
+        "description": "Create a caller API key. The server generates a high-entropy `sk-` plaintext, stores only its SHA-256 hash, and returns `plaintext_key` once. The request must grant models and must not include `key_hash`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiKeyCreateRequest"
+              }
+            }
+          },
+          "description": "Create a caller API key. The server generates a high-entropy `sk-` plaintext, stores only its SHA-256 hash, and returns `plaintext_key` once. The request must grant models and must not include `key_hash`."
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "description": "URL of the created resource",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "Always `no-store` because the response contains the plaintext key.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyCreatedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/api_keys/{id}": {
@@ -420,6 +743,145 @@ const OPENAPI_JSON_BASE: &str = r##"{
           "Caller API Keys"
         ],
         "description": "Get a caller API key by ID with plaintext credentials redacted."
+      },
+      "put": {
+        "summary": "Replace Caller API Key",
+        "tags": [
+          "Caller API Keys"
+        ],
+        "description": "Replace a caller API key's authorization, ownership, and rate limit. `key_hash` cannot be changed; rotate the key instead.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiKeyUpdateRequest"
+              }
+            }
+          },
+          "description": "Replace a caller API key's authorization, ownership, and rate limit. `key_hash` cannot be changed; rotate the key instead."
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicApiKeyEntry"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Caller API Key",
+        "tags": [
+          "Caller API Keys"
+        ],
+        "description": "Delete (revoke) a caller API key. Returns 409 if another resource still references it.",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Resource is still referenced, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/provider_keys": {
@@ -463,7 +925,85 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Provider Keys"
         ],
-        "description": "List all configured provider key resources."
+        "description": "List all configured provider key resources. `api_key` is masked as `***` unless the stored value is a `${VAR}` reference."
+      },
+      "post": {
+        "summary": "Create Provider Key",
+        "tags": [
+          "Provider Keys"
+        ],
+        "description": "Create a provider key. Duplicate `display_name` returns 409. `${VAR}` values are stored verbatim.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderKey"
+              }
+            }
+          },
+          "description": "Create a provider key. Duplicate `display_name` returns 409. `${VAR}` values are stored verbatim."
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "description": "URL of the created resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderKeyEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/provider_keys/{id}": {
@@ -526,7 +1066,146 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Provider Keys"
         ],
-        "description": "Get a provider key resource by ID."
+        "description": "Get a provider key by ID. `api_key` is masked as `***` unless the stored value is a `${VAR}` reference."
+      },
+      "put": {
+        "summary": "Replace Provider Key",
+        "tags": [
+          "Provider Keys"
+        ],
+        "description": "Replace a provider key. Sending `api_key: \"***\"` keeps the stored secret.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderKey"
+              }
+            }
+          },
+          "description": "Replace a provider key. Sending `api_key: \"***\"` keeps the stored secret."
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderKeyEntry"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Provider Key",
+        "tags": [
+          "Provider Keys"
+        ],
+        "description": "Delete a provider key. Returns 409 if a model, passthrough route, or budget still references it.",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Resource is still referenced, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/mcp_servers": {
@@ -1365,6 +2044,908 @@ const OPENAPI_JSON_BASE: &str = r##"{
           }
         }
       }
+    },
+    "/admin/v1/api_keys/{id}/rotate": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "Caller API key resource ID.",
+          "example": "c7f13a2e-5d6b-4b87-9f47-2c34de35f4aa"
+        }
+      ],
+      "post": {
+        "summary": "Rotate Caller API Key",
+        "tags": [
+          "Caller API Keys"
+        ],
+        "description": "Generate a new `sk-` plaintext for an existing key. The previous plaintext stops working after the new snapshot is applied. Returns 200 with `plaintext_key` once.",
+        "responses": {
+          "200": {
+            "description": "Rotated",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always `no-store`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyCreatedResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Writes unsupported in this deployment or concurrent modification",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/teams": {
+      "get": {
+        "summary": "List Teams",
+        "tags": [
+          "Teams"
+        ],
+        "description": "List all configured teams.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TeamEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Team",
+        "tags": [
+          "Teams"
+        ],
+        "description": "Create a team.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Team"
+              }
+            }
+          },
+          "description": "Create a team."
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "description": "URL of the created resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/teams/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "Team resource ID.",
+          "example": "c7f13a2e-5d6b-4b87-9f47-2c34de35f4aa"
+        }
+      ],
+      "get": {
+        "summary": "Get Team by ID",
+        "tags": [
+          "Teams"
+        ],
+        "description": "Get a team by ID.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamEntry"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace Team",
+        "tags": [
+          "Teams"
+        ],
+        "description": "Replace a team's name and tags.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Team"
+              }
+            }
+          },
+          "description": "Replace a team's name and tags."
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamEntry"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Team",
+        "tags": [
+          "Teams"
+        ],
+        "description": "Delete a team. Returns 409 if an API key, rate-limit policy, or budget still references it.",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Resource is still referenced, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/teams/{id}/api_keys": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "Team resource ID.",
+          "example": "c7f13a2e-5d6b-4b87-9f47-2c34de35f4aa"
+        }
+      ],
+      "get": {
+        "summary": "List Team API Keys",
+        "tags": [
+          "Teams"
+        ],
+        "description": "List caller API keys that belong to this team.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PublicApiKeyEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Team API Key",
+        "tags": [
+          "Teams"
+        ],
+        "description": "Create a caller API key for this team. The server sets `team_id` from the path.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiKeyCreateRequest"
+              }
+            }
+          },
+          "description": "Create a caller API key for this team. The server sets `team_id` from the path."
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "description": "URL of the created resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyCreatedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/rate_limit_policies": {
+      "get": {
+        "summary": "List Rate Limit Policies",
+        "tags": [
+          "Rate Limit Policies"
+        ],
+        "description": "List rate-limit policies. Optional `scope` and `scope_ref` query filters.",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "api_key",
+                "model",
+                "team",
+                "member",
+                "team_member"
+              ]
+            },
+            "description": "scope",
+            "example": "member"
+          },
+          {
+            "name": "scope_ref",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "scope_ref",
+            "example": "marvin"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RateLimitPolicyEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Rate Limit Policy",
+        "tags": [
+          "Rate Limit Policies"
+        ],
+        "description": "Create a rate-limit policy. Classic `scope_ref` values for api_key, model, team, and team_member must exist. `scope: member` uses a free-form user id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RateLimitPolicy"
+              }
+            }
+          },
+          "description": "Create a rate-limit policy. Classic `scope_ref` values for api_key, model, team, and team_member must exist. `scope: member` uses a free-form user id."
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "description": "URL of the created resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RateLimitPolicyEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/rate_limit_policies/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "Rate-limit policy resource ID.",
+          "example": "c7f13a2e-5d6b-4b87-9f47-2c34de35f4aa"
+        }
+      ],
+      "get": {
+        "summary": "Get Rate Limit Policy by ID",
+        "tags": [
+          "Rate Limit Policies"
+        ],
+        "description": "Get a rate-limit policy by ID.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RateLimitPolicyEntry"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace Rate Limit Policy",
+        "tags": [
+          "Rate Limit Policies"
+        ],
+        "description": "Replace a rate-limit policy.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RateLimitPolicy"
+              }
+            }
+          },
+          "description": "Replace a rate-limit policy."
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RateLimitPolicyEntry"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, referential integrity, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Rate Limit Policy",
+        "tags": [
+          "Rate Limit Policies"
+        ],
+        "description": "Delete a rate-limit policy.",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Resource is still referenced, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1528,7 +3109,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           "tool": {
             "type": "string",
             "minLength": 1,
-            "description": "Tool on that server, matched as a single-`*` glob against the bare tool name \u2014 the part after the `<server>__` namespace prefix. `\"*\"` covers every tool the server exposes.",
+            "description": "Tool on that server, matched as a single-`*` glob against the bare tool name — the part after the `<server>__` namespace prefix. `\"*\"` covers every tool the server exposes.",
             "example": "create_issue"
           }
         },
@@ -1630,7 +3211,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
             "items": {
               "type": "string"
             },
-            "description": "A2A agents this key may reach, named by their registered names. Entries are matched as single-`*` globs: `\"*\"` grants every agent and an entry without a `*` matches one agent exactly. When omitted, set to `null`, or set to an empty list, the key has no A2A agent access \u2014 access is granted explicitly."
+            "description": "A2A agents this key may reach, named by their registered names. Entries are matched as single-`*` globs: `\"*\"` grants every agent and an entry without a `*` matches one agent exactly. When omitted, set to `null`, or set to an empty list, the key has no A2A agent access — access is granted explicitly."
           },
           "expires_at": {
             "type": [
@@ -1645,6 +3226,22 @@ const OPENAPI_JSON_BASE: &str = r##"{
             "type": "boolean",
             "default": false,
             "description": "Administratively disabled. A disabled key is rejected with `401` until it is enabled again; the key itself is preserved."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "Operator-facing label for this key."
+          },
+          "team_id": {
+            "type": "string",
+            "description": "Team this API key belongs to."
+          },
+          "user_id": {
+            "type": "string",
+            "description": "Free-form caller attribution id. Does not require a users resource."
+          },
+          "user_name": {
+            "type": "string",
+            "description": "Readable caller name used for telemetry when no users document exists."
           }
         },
         "additionalProperties": false
@@ -1939,6 +3536,221 @@ const OPENAPI_JSON_BASE: &str = r##"{
             "description": "Configuration watch freshness. Omitted when the watch supervisor is not wired into the admin state."
           }
         }
+      },
+      "DeletedResponse": {
+        "type": "object",
+        "required": [
+          "deleted",
+          "id"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean",
+            "description": "Always true when the delete succeeded."
+          },
+          "id": {
+            "type": "string",
+            "description": "Resource ID."
+          }
+        }
+      },
+      "TeamEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "value",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Resource ID."
+          },
+          "value": {
+            "$ref": "#/components/schemas/Team",
+            "description": "Stored resource document."
+          },
+          "revision": {
+            "type": "integer",
+            "description": "Monotonic resource revision: the etcd mod_revision of the entry, or the load generation in file mode."
+          }
+        }
+      },
+      "RateLimitPolicyEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "value",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Resource ID."
+          },
+          "value": {
+            "$ref": "#/components/schemas/RateLimitPolicy",
+            "description": "Stored resource document."
+          },
+          "revision": {
+            "type": "integer",
+            "description": "Monotonic resource revision: the etcd mod_revision of the entry, or the load generation in file mode."
+          }
+        }
+      },
+      "ApiKeyCreateRequest": {
+        "type": "object",
+        "description": "Create a caller API key. Do not send `key_hash` or a plaintext key; the server generates both. At least one of `allow_all_models`, `allowed_models`, or `allowed_model_ids` is required.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Optional caller-supplied UUID for idempotent import."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "Operator-facing label."
+          },
+          "allowed_models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Model names this key may use, matched as single-* globs."
+          },
+          "allowed_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Model resource IDs this key may use."
+          },
+          "allow_all_models": {
+            "type": "boolean",
+            "description": "When true, the key may use every model."
+          },
+          "rate_limit": {
+            "$ref": "#/components/schemas/RateLimit",
+            "description": "Inline request, token, and concurrency limits for this key."
+          },
+          "team_id": {
+            "type": "string",
+            "description": "Team this API key belongs to."
+          },
+          "user_id": {
+            "type": "string",
+            "description": "Free-form caller attribution id."
+          },
+          "user_name": {
+            "type": "string",
+            "description": "Readable caller name used for telemetry."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339 timestamp after which the key stops authenticating."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "When true, the key is rejected until it is enabled again."
+          }
+        }
+      },
+      "ApiKeyUpdateRequest": {
+        "type": "object",
+        "description": "Replace a caller API key. The stored `key_hash` is preserved.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Optional caller-supplied UUID for idempotent import."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "Operator-facing label."
+          },
+          "allowed_models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Model names this key may use, matched as single-* globs."
+          },
+          "allowed_model_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Model resource IDs this key may use."
+          },
+          "allow_all_models": {
+            "type": "boolean",
+            "description": "When true, the key may use every model."
+          },
+          "rate_limit": {
+            "$ref": "#/components/schemas/RateLimit",
+            "description": "Inline request, token, and concurrency limits for this key."
+          },
+          "team_id": {
+            "type": "string",
+            "description": "Team this API key belongs to."
+          },
+          "user_id": {
+            "type": "string",
+            "description": "Free-form caller attribution id."
+          },
+          "user_name": {
+            "type": "string",
+            "description": "Readable caller name used for telemetry."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339 timestamp after which the key stops authenticating."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "When true, the key is rejected until it is enabled again."
+          }
+        }
+      },
+      "ApiKeyCreatedResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "plaintext_key",
+          "key_prefix",
+          "value",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Resource ID."
+          },
+          "plaintext_key": {
+            "type": "string",
+            "description": "Plaintext bearer returned only on create and rotate."
+          },
+          "key_prefix": {
+            "type": "string",
+            "description": "First characters of the plaintext key, for operator display."
+          },
+          "value": {
+            "$ref": "#/components/schemas/PublicApiKey",
+            "description": "Stored resource document."
+          },
+          "revision": {
+            "type": "integer",
+            "description": "Monotonic resource revision: the etcd mod_revision of the entry, or the load generation in file mode."
+          }
+        }
+      },
+      "PublicProviderKey": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ProviderKey"
+          }
+        ],
+        "description": "Provider key as returned by GET: `api_key` is `***` unless it is a `${VAR}` reference."
       }
     }
   },
@@ -1995,6 +3807,14 @@ const OPENAPI_JSON_BASE: &str = r##"{
     {
       "name": "Playground",
       "description": "In-process proxy playground endpoint for chat completions."
+    },
+    {
+      "name": "Teams",
+      "description": "Teams that caller API keys may belong to."
+    },
+    {
+      "name": "Rate Limit Policies",
+      "description": "Standalone rate-limit policies for keys, models, teams, and members."
     }
   ]
 }"##;
@@ -2064,6 +3884,14 @@ const RESOURCE_SCHEMAS: &[(&str, &str)] = &[
     (
         "Routing",
         include_str!("../../../schemas/resources/routing.schema.json"),
+    ),
+    (
+        "Team",
+        include_str!("../../../schemas/resources/team.schema.json"),
+    ),
+    (
+        "RateLimitPolicy",
+        include_str!("../../../schemas/resources/rate_limit_policy.schema.json"),
     ),
 ];
 
@@ -2138,6 +3966,10 @@ fn document_former_apikeys_paths(doc: &mut Value) {
     const PATH_PAIRS: &[(&str, &str)] = &[
         ("/admin/v1/api_keys", "/admin/v1/apikeys"),
         ("/admin/v1/api_keys/{id}", "/admin/v1/apikeys/{id}"),
+        (
+            "/admin/v1/api_keys/{id}/rotate",
+            "/admin/v1/apikeys/{id}/rotate",
+        ),
     ];
     for (canonical, former) in PATH_PAIRS {
         let mut item = doc["paths"][*canonical].clone();
@@ -2329,6 +4161,28 @@ fn add_variant_titles(doc: &mut Value) {
             "/components/schemas/SlsContentMode/oneOf",
             &["Metadata only", "Full content"],
         ),
+        (
+            "/components/schemas/RateLimitPolicy/oneOf",
+            &["Classic policy", "Conditional policy"],
+        ),
+        (
+            "/components/schemas/GroupByDimension/oneOf",
+            &["Fixed dimension", "Tag dimension"],
+        ),
+        (
+            "/components/schemas/PolicyDimension/oneOf",
+            &[
+                "Team",
+                "Member",
+                "API key",
+                "Model",
+                "Model name",
+                "Provider",
+                "Tag",
+                "Model tag",
+                "Provider key tag",
+            ],
+        ),
     ];
 
     for (pointer, titles) in variant_titles {
@@ -2387,6 +4241,37 @@ fn variant_property_mut<'a>(
 /// `aisix_core::models::schema`; these observability exporter kinds are the
 /// remaining set that does not, so they are filled in here.
 fn add_missing_property_descriptions(doc: &mut Value) {
+    for (pointer, description) in [
+        (
+            "/components/schemas/RateLimitPolicy/properties/name",
+            "Operator-facing policy name.",
+        ),
+        (
+            "/components/schemas/RateLimitPolicy/properties/scope",
+            "Classic-form subject: api_key, model, team, member, or team_member.",
+        ),
+        (
+            "/components/schemas/RateLimitPolicy/properties/scope_ref",
+            "Classic-form subject id. For `member` this is the caller `user_id` string.",
+        ),
+        (
+            "/components/schemas/RateLimitPolicy/properties/window",
+            "Classic-form window: second, minute, hour, or day.",
+        ),
+        (
+            "/components/schemas/RateLimitPolicy/properties/max_requests",
+            "Classic-form request cap for the window.",
+        ),
+        (
+            "/components/schemas/RateLimitPolicy/properties/max_tokens",
+            "Classic-form token cap for the window.",
+        ),
+    ] {
+        if let Some(Value::Object(map)) = doc.pointer_mut(pointer) {
+            map.entry("description".to_string())
+                .or_insert_with(|| Value::String(description.to_string()));
+        }
+    }
     for (schema, kind, property, description) in [
         (
             "ObservabilityExporter",
@@ -2642,11 +4527,12 @@ mod tests {
         let description = parsed["info"]["description"]
             .as_str()
             .expect("info.description must be a string");
-        assert!(description.contains("resource-management routes are read-only"));
+        assert!(description.contains("standalone file mode"));
         assert!(description.contains("open-source AISIX gateway"));
         assert!(description.contains("playground that forwards test completion requests"));
-        assert!(description.contains("does not create, update, or delete resources"));
+        assert!(description.contains("create, update, and delete"));
         assert!(description.contains("AISIX Enterprise or AISIX Cloud"));
+        assert!(!description.contains("read-only"));
         // Every route mounted in build_router should be documented.
         for path in [
             "/livez",
@@ -2657,10 +4543,17 @@ mod tests {
             "/admin/v1/models/status",
             "/admin/v1/api_keys",
             "/admin/v1/api_keys/{id}",
+            "/admin/v1/api_keys/{id}/rotate",
             "/admin/v1/apikeys",
             "/admin/v1/apikeys/{id}",
+            "/admin/v1/apikeys/{id}/rotate",
             "/admin/v1/provider_keys",
             "/admin/v1/provider_keys/{id}",
+            "/admin/v1/teams",
+            "/admin/v1/teams/{id}",
+            "/admin/v1/teams/{id}/api_keys",
+            "/admin/v1/rate_limit_policies",
+            "/admin/v1/rate_limit_policies/{id}",
             "/admin/v1/mcp_servers",
             "/admin/v1/mcp_servers/{id}",
             "/admin/v1/a2a_agents",
@@ -2709,6 +4602,12 @@ mod tests {
             "ObservabilityExporterEntry",
             "RateLimit",
             "Routing",
+            "Team",
+            "TeamEntry",
+            "RateLimitPolicy",
+            "RateLimitPolicyEntry",
+            "ApiKeyCreateRequest",
+            "ApiKeyCreatedResponse",
             "ModelCost",
             "ModelHealth",
             "ConfigStatus",
@@ -2744,10 +4643,17 @@ mod tests {
             "/admin/v1/models/status",
             "/admin/v1/api_keys",
             "/admin/v1/api_keys/{id}",
+            "/admin/v1/api_keys/{id}/rotate",
             "/admin/v1/apikeys",
             "/admin/v1/apikeys/{id}",
+            "/admin/v1/apikeys/{id}/rotate",
             "/admin/v1/provider_keys",
             "/admin/v1/provider_keys/{id}",
+            "/admin/v1/teams",
+            "/admin/v1/teams/{id}",
+            "/admin/v1/teams/{id}/api_keys",
+            "/admin/v1/rate_limit_policies",
+            "/admin/v1/rate_limit_policies/{id}",
             "/admin/v1/mcp_servers",
             "/admin/v1/mcp_servers/{id}",
             "/admin/v1/a2a_agents",
@@ -2771,26 +4677,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openapi_documents_no_admin_write_operations() {
-        // The resource write path was removed: the published reference
-        // must document GET-only resource routes (the playground POST is
-        // the sole non-GET operation, and it is not under /admin/v1/).
+    async fn openapi_documents_admin_write_operations() {
         let parsed: serde_json::Value =
             serde_json::from_str(merged_openapi()).expect("merged_openapi must parse");
         let paths = parsed["paths"]
             .as_object()
             .expect("paths must be an object");
 
+        let write_ops = [
+            ("/admin/v1/models", "post"),
+            ("/admin/v1/models/{id}", "put"),
+            ("/admin/v1/models/{id}", "delete"),
+            ("/admin/v1/provider_keys", "post"),
+            ("/admin/v1/provider_keys/{id}", "put"),
+            ("/admin/v1/provider_keys/{id}", "delete"),
+            ("/admin/v1/teams", "post"),
+            ("/admin/v1/teams/{id}", "put"),
+            ("/admin/v1/teams/{id}", "delete"),
+            ("/admin/v1/teams/{id}/api_keys", "post"),
+            ("/admin/v1/api_keys", "post"),
+            ("/admin/v1/api_keys/{id}", "put"),
+            ("/admin/v1/api_keys/{id}", "delete"),
+            ("/admin/v1/api_keys/{id}/rotate", "post"),
+            ("/admin/v1/apikeys", "post"),
+            ("/admin/v1/apikeys/{id}", "put"),
+            ("/admin/v1/apikeys/{id}", "delete"),
+            ("/admin/v1/apikeys/{id}/rotate", "post"),
+            ("/admin/v1/rate_limit_policies", "post"),
+            ("/admin/v1/rate_limit_policies/{id}", "put"),
+            ("/admin/v1/rate_limit_policies/{id}", "delete"),
+        ];
+        for (path, method) in write_ops {
+            assert!(
+                parsed["paths"][path][method].is_object(),
+                "missing write operation {method} {path}"
+            );
+        }
+        assert_eq!(
+            parsed["paths"]["/admin/v1/models"]["post"]["responses"]["201"]["description"],
+            "Created"
+        );
+        assert!(parsed["paths"].get("/admin/v1/users").is_none());
+
+        let mut op_count = 0usize;
         for (path, item) in paths {
             let item = item.as_object().expect("path item must be an object");
             for (method, op) in item {
                 if method == "parameters" {
                     continue;
                 }
-                if path.starts_with("/admin/v1/") {
+                op_count += 1;
+                if path.starts_with("/admin/v1/")
+                    && !write_ops.iter().any(|(p, m)| p == path && *m == method)
+                {
                     assert_eq!(
                         method, "get",
-                        "{method} {path}: resource routes are read-only after write removal"
+                        "{method} {path}: unexpected write on a read-only resource"
                     );
                 }
                 assert!(
@@ -2799,6 +4741,8 @@ mod tests {
                 );
             }
         }
+        assert_eq!(paths.len(), 34, "OpenAPI path count");
+        assert_eq!(op_count, 53, "OpenAPI operation count");
 
         // Schema prose must not resurrect the write lifecycle either:
         // every documented `revision` field describes the read-side
