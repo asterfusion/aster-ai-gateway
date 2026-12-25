@@ -9,11 +9,18 @@
 //! lives on the dedicated metrics listener (see [`metrics_router`]),
 //! identical in standalone and managed mode.
 //!
-//! Admin-key protected routes (read-only — every resource route serves
-//! GET; `api_keys` is also served at the former `apikeys` spelling):
-//! - `GET /admin/v1/models` and `GET /admin/v1/models/:id`
-//! - `GET /admin/v1/api_keys` and `GET /admin/v1/api_keys/:id`
-//! - `GET /admin/v1/provider_keys` and `GET /admin/v1/provider_keys/:id`
+//! Admin-key protected routes (`api_keys` is also served at the former
+//! `apikeys` spelling). Standalone file mode accepts writes for
+//! `provider_keys`, `models`, `teams`, `api_keys`, and
+//! `rate_limit_policies`; etcd mode answers writes with 409.
+//! - `GET/POST /admin/v1/models`, `GET/PUT/DELETE /admin/v1/models/:id`
+//! - `GET/POST /admin/v1/api_keys`, `GET/PUT/DELETE /admin/v1/api_keys/:id`,
+//!   `POST /admin/v1/api_keys/:id/rotate`
+//! - `GET/POST /admin/v1/provider_keys`, `GET/PUT/DELETE /admin/v1/provider_keys/:id`
+//! - `GET/POST /admin/v1/teams`, `GET/PUT/DELETE /admin/v1/teams/:id`,
+//!   `GET/POST /admin/v1/teams/:id/api_keys`
+//! - `GET/POST /admin/v1/rate_limit_policies`,
+//!   `GET/PUT/DELETE /admin/v1/rate_limit_policies/:id`
 //! - `GET /admin/v1/guardrails` and `GET /admin/v1/guardrails/:id`
 //! - `GET /admin/v1/cache_policies` and `GET /admin/v1/cache_policies/:id`
 //! - `GET /admin/v1/observability_exporters` and
@@ -24,13 +31,9 @@
 //!   `GET /admin/v1/passthrough_routes/:id`
 //! - `GET /admin/v1/models/status`, `GET /admin/v1/health`
 //!
-//! The resource write endpoints (POST/PUT/DELETE, including api-key
-//! rotate) were removed in favor of the declarative configuration
-//! paths — a `resources_file` source (`resources.yaml`, reloaded on
-//! SIGHUP) or direct etcd writes. Writes to the routes above answer
-//! 405; the rotate path is gone (404). The storage layer stays
-//! pluggable via the read-only [`ConfigStore`] trait; production wires
-//! etcd or the file-snapshot store, tests use [`InMemoryStore`].
+//! The storage layer stays pluggable via the read-only [`ConfigStore`]
+//! trait; production wires etcd or the file-snapshot store, tests use
+//! [`InMemoryStore`]. Writes go through [`AdminWriteBackend`].
 //!
 //! Errors follow the simple admin envelope: `{"error_msg": "..."}`,
 //! distinct from the proxy's OpenAI-style envelope.
@@ -45,6 +48,7 @@ mod cache_policies_handlers;
 mod error;
 pub mod etcd_store;
 pub mod file_store;
+pub mod file_write_backend;
 mod guardrails_handlers;
 mod health_handler;
 mod mcp_servers_handlers;
@@ -55,15 +59,23 @@ mod openapi;
 mod passthrough_routes_handlers;
 mod playground_handler;
 mod provider_keys_handlers;
+mod rate_limit_policies_handlers;
+mod references;
 mod state;
 pub mod store;
+mod teams_handlers;
+pub mod write_backend;
+mod write_ops;
+mod yaml_file;
 
 pub use auth::AdminAuth;
 pub use error::{AdminError, ErrorBody};
 pub use etcd_store::EtcdConfigStore;
 pub use file_store::FileManagedStore;
+pub use file_write_backend::{file_write_backend, FileWriteBackend};
 pub use state::AdminState;
 pub use store::{ConfigStore, InMemoryStore, StoreError};
+pub use write_backend::{AdminWriteBackend, UnsupportedWriteBackend};
 
 use aisix_core::config::PrometheusConfig;
 use aisix_core::ConfigStatus;
@@ -113,11 +125,13 @@ pub fn build_router(state: AdminState) -> Router {
         .route("/admin/openapi-scalar", get(openapi::openapi_scalar))
         .route(
             "/admin/v1/models",
-            get(models_handlers::list_models),
+            get(models_handlers::list_models).post(models_handlers::create_model),
         )
         .route(
             "/admin/v1/models/:id",
-            get(models_handlers::get_model),
+            get(models_handlers::get_model)
+                .put(models_handlers::update_model)
+                .delete(models_handlers::delete_model),
         )
         .route(
             "/admin/v1/models/status",
@@ -128,27 +142,67 @@ pub fn build_router(state: AdminState) -> Router {
         // spelling. Same handlers; existing callers keep working.
         .route(
             "/admin/v1/api_keys",
-            get(apikeys_handlers::list_apikeys),
+            get(apikeys_handlers::list_apikeys).post(apikeys_handlers::create_apikey),
         )
         .route(
             "/admin/v1/api_keys/:id",
-            get(apikeys_handlers::get_apikey),
+            get(apikeys_handlers::get_apikey)
+                .put(apikeys_handlers::update_apikey)
+                .delete(apikeys_handlers::delete_apikey),
+        )
+        .route(
+            "/admin/v1/api_keys/:id/rotate",
+            post(apikeys_handlers::rotate_apikey),
         )
         .route(
             "/admin/v1/apikeys",
-            get(apikeys_handlers::list_apikeys),
+            get(apikeys_handlers::list_apikeys).post(apikeys_handlers::create_apikey),
         )
         .route(
             "/admin/v1/apikeys/:id",
-            get(apikeys_handlers::get_apikey),
+            get(apikeys_handlers::get_apikey)
+                .put(apikeys_handlers::update_apikey)
+                .delete(apikeys_handlers::delete_apikey),
+        )
+        .route(
+            "/admin/v1/apikeys/:id/rotate",
+            post(apikeys_handlers::rotate_apikey),
         )
         .route(
             "/admin/v1/provider_keys",
-            get(provider_keys_handlers::list_provider_keys),
+            get(provider_keys_handlers::list_provider_keys)
+                .post(provider_keys_handlers::create_provider_key),
         )
         .route(
             "/admin/v1/provider_keys/:id",
-            get(provider_keys_handlers::get_provider_key),
+            get(provider_keys_handlers::get_provider_key)
+                .put(provider_keys_handlers::update_provider_key)
+                .delete(provider_keys_handlers::delete_provider_key),
+        )
+        .route(
+            "/admin/v1/teams",
+            get(teams_handlers::list_teams).post(teams_handlers::create_team),
+        )
+        .route(
+            "/admin/v1/teams/:id",
+            get(teams_handlers::get_team)
+                .put(teams_handlers::update_team)
+                .delete(teams_handlers::delete_team),
+        )
+        .route(
+            "/admin/v1/teams/:id/api_keys",
+            get(teams_handlers::list_team_api_keys).post(teams_handlers::create_team_api_key),
+        )
+        .route(
+            "/admin/v1/rate_limit_policies",
+            get(rate_limit_policies_handlers::list_rate_limit_policies)
+                .post(rate_limit_policies_handlers::create_rate_limit_policy),
+        )
+        .route(
+            "/admin/v1/rate_limit_policies/:id",
+            get(rate_limit_policies_handlers::get_rate_limit_policy)
+                .put(rate_limit_policies_handlers::update_rate_limit_policy)
+                .delete(rate_limit_policies_handlers::delete_rate_limit_policy),
         )
         .route(
             "/admin/v1/mcp_servers",
@@ -1089,7 +1143,7 @@ mod tests {
         use aisix_core::resource::ResourceEntry;
         use aisix_core::{
             A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
-            PassthroughRoute, ProviderKey,
+            PassthroughRoute, ProviderKey, RateLimitPolicy, Team,
         };
 
         // A store whose every call fails with backend detail an anonymous
@@ -1126,6 +1180,8 @@ mod tests {
             { McpServer, get_mcp_server, list_mcp_servers }
             { A2aAgent, get_a2a_agent, list_a2a_agents }
             { PassthroughRoute, get_passthrough_route, list_passthrough_routes }
+            { Team, get_team, list_teams }
+            { RateLimitPolicy, get_rate_limit_policy, list_rate_limit_policies }
         }
 
         let app = metrics_router(
@@ -1164,7 +1220,7 @@ mod tests {
         use aisix_core::resource::ResourceEntry;
         use aisix_core::{
             A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
-            PassthroughRoute, ProviderKey,
+            PassthroughRoute, ProviderKey, RateLimitPolicy, Team,
         };
 
         // A store whose every call never resolves (mimics a blackholed
@@ -1201,6 +1257,8 @@ mod tests {
             { McpServer, get_mcp_server, list_mcp_servers }
             { A2aAgent, get_a2a_agent, list_a2a_agents }
             { PassthroughRoute, get_passthrough_route, list_passthrough_routes }
+            { Team, get_team, list_teams }
+            { RateLimitPolicy, get_rate_limit_policy, list_rate_limit_policies }
         }
 
         let app = metrics_router(
@@ -1429,14 +1487,6 @@ mod tests {
 
     // ──────────────────── Guardrail payloads ────────────────────
 
-    fn guardrail_payload(name: &str) -> Value {
-        json!({
-            "name": name,
-            "kind": "keyword",
-            "patterns": [{"kind": "literal", "value": "secret"}]
-        })
-    }
-
     // ──────────────────── Health endpoint ────────────────────
 
     #[tokio::test]
@@ -1594,109 +1644,70 @@ mod tests {
         AdminState::new(handle, store, &cfg())
     }
 
-    // ──────────────────── Removed write path ────────────────────
+    // ──────────────────── Write path ────────────────────
 
-    /// The resource write path was removed: every collection and `:id`
-    /// route serves GET only, so POST/PUT/DELETE answer 405 with an
-    /// `Allow: GET` header — regardless of store backend or auth.
+    /// Without a file write backend (etcd standalone / in-memory tests)
+    /// resource writes answer 409. Kinds that never gained a write
+    /// surface still answer 405.
     #[tokio::test]
-    async fn removed_resource_writes_answer_405_with_allow_get() {
-        // The FULL matrix — every route spelling × every write method.
-        // A partial revert (say, PUT re-added on one {id} route) must
-        // fail here; a sampled subset would let it through.
-        const ROUTE_SPELLINGS: [&str; 9] = [
-            "models",
-            "api_keys",
-            "apikeys", // former spelling: same removed write path
-            "provider_keys",
-            "guardrails",
-            "cache_policies",
-            "observability_exporters",
-            "mcp_servers",
-            "a2a_agents",
-        ];
-        let mut writes: Vec<(&str, String, Option<Value>)> = Vec::new();
-        for kind in ROUTE_SPELLINGS {
-            writes.push(("POST", format!("/admin/v1/{kind}"), None));
-            writes.push(("PUT", format!("/admin/v1/{kind}/some-id"), None));
-            writes.push(("DELETE", format!("/admin/v1/{kind}/some-id"), None));
-        }
-        // Plus representative rows with well-formed bodies, pinning that
-        // a valid payload doesn't route any differently.
-        writes.push((
-            "POST",
-            "/admin/v1/models".into(),
-            Some(model_payload("new")),
-        ));
-        writes.push((
-            "PUT",
-            "/admin/v1/models/m-1".into(),
-            Some(model_payload("m")),
-        ));
-        writes.push((
-            "POST",
-            "/admin/v1/api_keys".into(),
-            Some(apikey_payload("sk-x", &["*"])),
-        ));
-        writes.push((
-            "POST",
-            "/admin/v1/guardrails".into(),
-            Some(guardrail_payload("g")),
-        ));
-        for (method, uri, body) in writes {
+    async fn etcd_mode_writes_answer_409_and_readonly_kinds_stay_405() {
+        for (method, uri, body) in [
+            ("POST", "/admin/v1/models", Some(model_payload("new"))),
+            ("PUT", "/admin/v1/models/m-1", Some(model_payload("m"))),
+            ("DELETE", "/admin/v1/models/m-1", None),
+            (
+                "POST",
+                "/admin/v1/api_keys",
+                Some(json!({"allowed_models": ["*"]})),
+            ),
+            (
+                "POST",
+                "/admin/v1/provider_keys",
+                Some(json!({"display_name": "p", "api_key": "k"})),
+            ),
+            ("POST", "/admin/v1/teams", Some(json!({"name": "t"}))),
+        ] {
             let app = build_router(build_state());
-            let resp = run(app, auth_req(method, &uri, body)).await;
+            let resp = run(app, auth_req(method, uri, body)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::CONFLICT,
+                "{method} {uri} must answer 409 without a file write backend",
+            );
+        }
+
+        for (method, uri) in [
+            ("POST", "/admin/v1/guardrails"),
+            ("PUT", "/admin/v1/guardrails/some-id"),
+            ("DELETE", "/admin/v1/mcp_servers/some-id"),
+        ] {
+            let app = build_router(build_state());
+            let resp = run(app, auth_req(method, uri, None)).await;
             assert_eq!(
                 resp.status(),
                 StatusCode::METHOD_NOT_ALLOWED,
-                "{method} {uri} must answer 405 after write removal",
-            );
-            let allow = resp
-                .headers()
-                .get(axum::http::header::ALLOW)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_else(|| panic!("{method} {uri}: missing Allow header"));
-            assert!(
-                allow.contains("GET"),
-                "{method} {uri}: Allow must advertise GET, got {allow}",
+                "{method} {uri} stays GET-only",
             );
         }
-
-        // Method routing answers before auth: an unauthenticated write
-        // gets the same 405 (there is no write endpoint to protect).
-        let app = build_router(build_state());
-        let req = Request::builder()
-            .method("POST")
-            .uri("/admin/v1/models")
-            .header("content-type", "application/json")
-            .body(Body::from(model_payload("x").to_string()))
-            .unwrap();
-        let resp = run(app, req).await;
-        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    /// The rotate route was removed outright, so it 404s — the path no
-    /// longer exists (it was POST-only, there is no read to keep).
-    /// POST alone can't prove the route is gone: the old handler also
-    /// answered 404 for an unknown id. GET is the discriminator — a
-    /// surviving POST-only route would answer GET with 405, an absent
-    /// route with 404.
     #[tokio::test]
-    async fn removed_rotate_route_answers_404() {
-        for uri in [
-            "/admin/v1/api_keys/some-id/rotate",
-            "/admin/v1/apikeys/some-id/rotate",
-        ] {
-            for method in ["POST", "GET"] {
-                let app = build_router(build_state());
-                let resp = run(app, auth_req(method, uri, None)).await;
-                assert_eq!(
-                    resp.status(),
-                    StatusCode::NOT_FOUND,
-                    "{method} {uri} must 404 after rotate removal",
-                );
-            }
-        }
+    async fn rotate_route_requires_an_existing_key() {
+        let app = build_router(build_state());
+        let resp = run(
+            app,
+            auth_req("POST", "/admin/v1/api_keys/some-id/rotate", None),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        let app = build_router(build_state());
+        let resp = run(
+            app,
+            auth_req("GET", "/admin/v1/api_keys/some-id/rotate", None),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[tokio::test]

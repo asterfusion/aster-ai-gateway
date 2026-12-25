@@ -186,7 +186,7 @@ describe("file resource source: smoke + read-only admin surface", () => {
     expect(body.choices[0]?.message.role).toBe("assistant");
   });
 
-  test("admin surface is read-only: reads serve the file contents, writes answer 405, rotate 404", async () => {
+  test("admin surface serves file contents and accepts file-mode writes", async () => {
     if (!app) throw new Error("setup failed");
     const auth = { authorization: `Bearer ${app.adminKey}` };
 
@@ -203,9 +203,9 @@ describe("file resource source: smoke + read-only admin surface", () => {
       [UNSCOPED, "file-unscoped"],
     ]);
 
-    // The write endpoints were removed: the routes serve GET only, so
-    // POST/DELETE answer 405 with an Allow header advertising GET.
-    const postRes = await fetch(`${app.adminUrl}/admin/v1/models`, {
+    // A create that names a missing provider key is rejected and does
+    // not change the resource set.
+    const badPost = await fetch(`${app.adminUrl}/admin/v1/models`, {
       method: "POST",
       headers: { ...auth, "content-type": "application/json" },
       body: JSON.stringify({
@@ -215,24 +215,39 @@ describe("file resource source: smoke + read-only admin surface", () => {
         provider_key_id: "11111111-1111-1111-1111-111111111111",
       }),
     });
-    expect(postRes.status).toBe(405);
-    expect(postRes.headers.get("allow")).toContain("GET");
-    await postRes.text();
+    expect(badPost.status).toBe(400);
+    await badPost.text();
 
-    // The refused write did not change the resource set.
     const relist = await fetch(`${app.adminUrl}/admin/v1/models`, { headers: auth });
     expect(((await relist.json()) as unknown[]).length).toBe(3);
 
-    const delRes = await fetch(`${app.adminUrl}/admin/v1/models/any-id`, {
+    const postRes = await fetch(`${app.adminUrl}/admin/v1/models`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        display_name: "file-created",
+        provider: "openai",
+        model_name: "gpt-4o",
+        provider_key_id: PK,
+      }),
+    });
+    expect(postRes.status).toBe(201);
+    expect(postRes.headers.get("location")).toMatch(/^\/admin\/v1\/models\//);
+    const created = (await postRes.json()) as { id: string };
+    const delRes = await fetch(`${app.adminUrl}/admin/v1/models/${created.id}`, {
       method: "DELETE",
       headers: auth,
     });
-    expect(delRes.status).toBe(405);
-    expect(delRes.headers.get("allow")).toContain("GET");
+    expect(delRes.status).toBe(200);
     await delRes.text();
 
-    // The rotate route was removed outright (it was POST-only), so the
-    // path no longer exists at all.
+    const missingDel = await fetch(`${app.adminUrl}/admin/v1/models/any-id`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    expect(missingDel.status).toBe(404);
+    await missingDel.text();
+
     const rotateRes = await fetch(`${app.adminUrl}/admin/v1/api_keys/any-id/rotate`, {
       method: "POST",
       headers: auth,
@@ -240,15 +255,12 @@ describe("file resource source: smoke + read-only admin surface", () => {
     expect(rotateRes.status).toBe(404);
     await rotateRes.text();
 
-    // Method routing answers before auth: an unauthenticated write gets
-    // the same 405 — there is no write endpoint left to protect, and
-    // the 405 body carries no resources-file detail to leak.
     const unauthed = await fetch(`${app.adminUrl}/admin/v1/models`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ display_name: "nope" }),
     });
-    expect(unauthed.status).toBe(405);
+    expect(unauthed.status).toBe(401);
     expect((await unauthed.text())).not.toContain(app.resourcesPath!);
   });
 

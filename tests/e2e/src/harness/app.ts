@@ -21,7 +21,7 @@ export interface AppOverrides {
    * through `SeedClient`/`EtcdClient`, never the Admin API.
    *
    * Only tests whose subject IS the Admin API read surface (admin
-   * auth, the removed-write 405/404 contract, health, OpenAPI,
+   * auth, the Admin write contract, health, OpenAPI,
    * status-equivalence) opt back in with `admin: true`.
    */
   admin?: boolean;
