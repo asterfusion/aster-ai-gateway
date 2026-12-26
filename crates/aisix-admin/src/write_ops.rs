@@ -128,9 +128,8 @@ pub async fn apply_delete(
 
 pub fn generate_plaintext_key() -> String {
     use base64::Engine;
-    use rand::RngCore;
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    aws_lc_rs::rand::fill(&mut bytes).expect("the crypto module's random generator");
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     format!("sk-{encoded}")
 }
@@ -165,6 +164,11 @@ mod tests {
         assert_eq!(mask_secret("secret"), MASKED_SECRET);
         let key = generate_plaintext_key();
         assert!(key.starts_with("sk-"));
+        assert_eq!(key.len(), 46);
+        assert!(key[3..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert_ne!(key, generate_plaintext_key());
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::IF_MATCH,
