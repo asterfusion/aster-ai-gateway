@@ -1,7 +1,7 @@
 name: ghcr retention
 
 # Retention for the images docker-image.yml pushes to ghcr.io/asterfusion/aster-ai-gateway and
-# for their cosign signatures in the shared ghcr.io/api7/notary package: keep
+# for their cosign signatures in ghcr.io/asterfusion/notary: keep
 # the three newest main builds (versions tagged only sha-* / dev) and the one
 # carrying dev, delete ci-test-* images after three days, their untagged
 # children with them, and untagged versions nothing references once a day old.
@@ -9,7 +9,10 @@ name: ghcr retention
 # max_deletes DELETEs, so a backlog drains over several daily runs. The
 # selection rules live in scripts/ghcr-retention.sh. A pull request that edits
 # this cleanup runs it as a dry run, so listing both packages is proven before
-# merge.
+# merge. Notary cleanup runs only when COSIGN_SIGN=true; otherwise
+# NOTARY_IMAGE is empty and the script skips the notary package. If
+# COSIGN_SIGN=true but ghcr.io/asterfusion/notary does not exist yet (no
+# signature has been pushed), listing that package still fails with HTTP 404.
 
 on:
   schedule:
@@ -73,6 +76,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAX_DELETES: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.max_deletes) || '' }}
+          NOTARY_IMAGE: ${{ vars.COSIGN_SIGN == 'true' && (vars.NOTARY_IMAGE || 'asterfusion/notary') || '' }}
         run: scripts/ghcr-retention.sh --dry-run
       - name: Notice that the image package is not published yet
         if: github.event_name == 'pull_request' && steps.package.outputs.status == '404'
@@ -95,4 +99,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAX_DELETES: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.max_deletes) || '' }}
+          NOTARY_IMAGE: ${{ vars.COSIGN_SIGN == 'true' && (vars.NOTARY_IMAGE || 'asterfusion/notary') || '' }}
         run: scripts/ghcr-retention.sh

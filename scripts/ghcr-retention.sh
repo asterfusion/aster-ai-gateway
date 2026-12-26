@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Retention for the ghcr packages docker-image.yml pushes to, and for their
-# cosign signatures in the shared ghcr.io/api7/notary package.
+# cosign signatures in the ghcr.io/asterfusion/notary package.
 #
 # Per image package:
 #   main-built  versions whose tags are all `sha-*` / `dev`: the MAIN_KEEP
@@ -15,9 +15,10 @@
 #               than ORPHAN_MIN_AGE_DAYS (in-flight builds push children before
 #               their index, so a young one may still be claimed).
 #
-# notary is shared with other products (API7 EE signs into it too), so a
-# signature is deleted only when every cosign payload in it names this image
-# at a digest this run deletes. Anything else in notary is left alone.
+# notary may hold signatures for more than this image, so a signature is
+# deleted only when every cosign payload in it names this image at a digest
+# this run deletes. Anything else in notary is left alone. An empty
+# NOTARY_IMAGE skips notary cleanup entirely.
 #
 # Deletion runs oldest first, one unit at a time: an index's signatures, its
 # children's signatures, its children, then the index (an orphan: its
@@ -43,7 +44,7 @@ set -euo pipefail
 export LC_ALL=C
 
 IMAGES="${IMAGES:-asterfusion/aster-ai-gateway}"
-NOTARY_IMAGE="${NOTARY_IMAGE:-api7/notary}"
+NOTARY_IMAGE="${NOTARY_IMAGE-asterfusion/notary}"
 MAIN_KEEP="${MAIN_KEEP:-3}"
 CI_TEST_MAX_AGE_DAYS="${CI_TEST_MAX_AGE_DAYS:-3}"
 ORPHAN_MIN_AGE_DAYS="${ORPHAN_MIN_AGE_DAYS:-1}"
@@ -256,7 +257,7 @@ done
 # aborts with nothing deleted.
 : > "$work/signatures.tsv"
 : > "$work/notary_matched.tsv"
-if [ -s "$work/deleted_digests" ]; then
+if [ -n "$NOTARY_IMAGE" ] && [ -s "$work/deleted_digests" ]; then
   list_versions "$NOTARY_IMAGE" > "$work/notary.tsv"
   notary_total=$(wc -l < "$work/notary.tsv")
   IMAGE="$NOTARY_IMAGE"
@@ -354,10 +355,14 @@ for image in $IMAGES; do
 done
 remaining=$((backlog - executed))
 {
-  echo "ghcr.io/$NOTARY_IMAGE:"
-  echo "  signatures tagged after a digest past retention: $(wc -l < "$work/notary_matched.tsv")"
-  echo "  attributed by the cosign payload: $(wc -l < "$work/signatures.tsv")"
-  awk -F'\t' '{ n[$5]++ } END { for (i in n) print "    " i ": " n[i] }' "$work/signatures.tsv" | sort
+  if [ -n "$NOTARY_IMAGE" ]; then
+    echo "ghcr.io/$NOTARY_IMAGE:"
+    echo "  signatures tagged after a digest past retention: $(wc -l < "$work/notary_matched.tsv")"
+    echo "  attributed by the cosign payload: $(wc -l < "$work/signatures.tsv")"
+    awk -F'\t' '{ n[$5]++ } END { for (i in n) print "    " i ": " n[i] }' "$work/signatures.tsv" | sort
+  else
+    echo "notary signature cleanup skipped (NOTARY_IMAGE is empty)"
+  fi
   echo "this run ($verb, cap $MAX_DELETES): main $(done_of main), ci-test $(done_of ci-test), children $(done_of child), orphans $(done_of orphan), signatures $(done_of signature); $executed of $backlog DELETEs${stopped:+, stopped: $stopped}"
   [ "$remaining" -gt 0 ] && [ "$MAX_DELETES" -gt 0 ] && echo "left for later runs: $remaining DELETEs, about $(( (remaining + MAX_DELETES - 1) / MAX_DELETES )) more daily runs at this cap"
   true

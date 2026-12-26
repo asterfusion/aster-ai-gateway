@@ -100,7 +100,7 @@ run() {
   printf '50\t%s\t%s\tsha-50\n' "$(digest 50)" "$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%SZ)" > "$FIXTURE/img.leak"
   printf '150\tsha256:%064d\t%s\tsha256-%064d.sig\n' 950 "$old" 1 > "$FIXTURE/notary.leak"
   for q; do tr ' ' '\n' <<<"${q#*=}" > "$FIXTURE/${q%%=*}"; done
-  PATH="$root/bin:$PATH" IMAGES=t/img NOTARY_IMAGE=t/notary MAIN_KEEP=3 \
+  PATH="$root/bin:$PATH" IMAGES=t/img NOTARY_IMAGE="${NOTARY_IMAGE-t/notary}" MAIN_KEEP=3 \
     DELETE_INTERVAL=0 GH_RETRY_DELAY=0 GH_ATTEMPTS=3 GH_TOKEN=x \
     "$script" > "$FIXTURE/out" 2>&1 || rc=$?
   local got_deletes
@@ -133,5 +133,15 @@ run delete-conn-then-ok 0 "101 1 102 102 2" delete-102=conn
 run delete-502-exhausted 1 "101 101 101" delete-101="502 502 502"
 run delete-403-not-retried 1 "101" delete-101=403
 run delete-429-stops 0 "101 1 102" delete-102=429
+
+# Empty NOTARY_IMAGE skips notary listing/attribution and still deletes the
+# expired image versions. A regression that still talks to notary would
+# record list-notary (or fail looking up a missing package).
+NOTARY_IMAGE= run skip-empty-notary 0 "1 2"
+grep -q '^list-notary$' "$root/skip-empty-notary/calls" && { echo "FAIL skip-empty-notary: listed the notary package"; fail=1; }
+grep -q 'notary signature cleanup skipped (NOTARY_IMAGE is empty)' "$root/skip-empty-notary/out" \
+  || { echo "FAIL skip-empty-notary: missing skip note in report"; fail=1; }
+grep -q 'signatures 0; 2 of 2 DELETEs' "$root/skip-empty-notary/out" \
+  || { echo "FAIL skip-empty-notary: unexpected report"; fail=1; }
 
 exit "$fail"
