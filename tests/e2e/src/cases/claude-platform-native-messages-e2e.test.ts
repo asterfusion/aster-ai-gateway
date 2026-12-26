@@ -195,7 +195,7 @@ async function startUpstream(): Promise<Upstream> {
         }
         return json({ input_tokens: 77 });
       }
-      if (path.endsWith("/count-tokens") && (path.includes("claude-nocount") || path.includes("claude-opus-5-5"))) {
+      if (path.endsWith("/count-tokens") && ["claude-nocount", "claude-opus-5-5", "failprofile"].some((id) => path.includes(id))) {
         res.writeHead(400, { "content-type": "application/json", "x-amzn-errortype": "ValidationException" });
         res.end(JSON.stringify({ message: "The provided model doesn't support counting tokens." }));
         return;
@@ -256,6 +256,8 @@ async function startUpstream(): Promise<Upstream> {
       res.end(JSON.stringify({ message: `no route ${path}` }));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -474,7 +476,6 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       routing: {
         strategy: "failover",
         targets: [{ model: BEDROCK_PROFILE_FAILING }, { model: ANTHROPIC }],
-        max_fallbacks: 0,
       },
     });
     for (const [display_name, first, fallback] of [
@@ -1021,7 +1022,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     ]);
   });
 
-  test("count_tokens passes over a profile whose lookup just failed, while that failure is held back", async (ctx) => {
+  test("a profile whose lookup failed is counted by its own ARN, and its refusal moves the group on", async (ctx) => {
     if (skip(ctx)) return;
     const count = async () => {
       const before = upstream!.received.length;
@@ -1039,7 +1040,10 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     const next = await count();
     expect(next.status, next.text).toBe(200);
     expect(JSON.parse(next.text)).toEqual({ input_tokens: 99 });
-    expect(next.paths).toEqual(["/v1/messages/count_tokens"]);
+    expect(next.paths).toEqual([
+      `/model/${profileArn("failprofile")}/count-tokens`,
+      "/v1/messages/count_tokens",
+    ]);
   });
 
   test("Vertex AI rawPredict gets the caller's body, adapted, and answers natively", async (ctx) => {

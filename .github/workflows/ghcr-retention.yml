@@ -12,7 +12,9 @@ name: ghcr retention
 # merge. Notary cleanup runs only when COSIGN_SIGN=true; otherwise
 # NOTARY_IMAGE is empty and the script skips the notary package. If
 # COSIGN_SIGN=true but ghcr.io/asterfusion/notary does not exist yet (no
-# signature has been pushed), listing that package still fails with HTTP 404.
+# signature has been pushed), a pull-request dry run skips only notary
+# listing after retrying the existence probe; scheduled and dispatched
+# cleanup still fail closed on that HTTP 404.
 
 on:
   schedule:
@@ -71,17 +73,61 @@ jobs:
             "https://api.github.com/orgs/asterfusion/packages/container/aster-ai-gateway") || status=000
           echo "status=$status" >> "$GITHUB_OUTPUT"
           echo "ghcr.io/asterfusion/aster-ai-gateway: HTTP $status"
+      # COSIGN_SIGN=true before the first signature leaves
+      # ghcr.io/asterfusion/notary unpublished (HTTP 404). Pull requests
+      # retry that probe and, if it stays 404, skip only notary listing.
+      # Scheduled cleanup still fails closed.
+      - name: Check whether the notary package exists
+        id: notary
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTARY_IMAGE: ${{ vars.COSIGN_SIGN == 'true' && (vars.NOTARY_IMAGE || 'asterfusion/notary') || '' }}
+        run: |
+          if [ -z "$NOTARY_IMAGE" ]; then
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+            echo "notary listing skipped: COSIGN_SIGN is not true"
+            exit 0
+          fi
+          pkg="${NOTARY_IMAGE#*/}"
+          status=000
+          delay=5
+          for attempt in 1 2 3 4; do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/orgs/asterfusion/packages/container/${pkg}") || status=000
+            echo "ghcr.io/asterfusion/${pkg}: HTTP $status (attempt $attempt)"
+            # Retry 404 and transport failure: GitHub has answered 404 for a
+            # package that exists. Any other status is final.
+            if [ "$status" != 404 ] && [ "$status" != 000 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              sleep "$delay"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: List versions past retention
         if: steps.package.outputs.status != '404'
         env:
           GH_TOKEN: ${{ github.token }}
           MAX_DELETES: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.max_deletes) || '' }}
-          NOTARY_IMAGE: ${{ vars.COSIGN_SIGN == 'true' && (vars.NOTARY_IMAGE || 'asterfusion/notary') || '' }}
+          # If the notary package is still unpublished after retries, keep the
+          # image dry run and skip only notary listing.
+          NOTARY_IMAGE: ${{ (steps.notary.outputs.status == '404' && '') || (vars.COSIGN_SIGN == 'true' && (vars.NOTARY_IMAGE || 'asterfusion/notary') || '') }}
         run: scripts/ghcr-retention.sh --dry-run
       - name: Notice that the image package is not published yet
         if: github.event_name == 'pull_request' && steps.package.outputs.status == '404'
         run: |
           echo "::notice::ghcr.io/asterfusion/aster-ai-gateway has not been published yet (HTTP 404), so the live retention dry run is skipped on this pull request. It runs normally once the first image is pushed."
+      - name: Notice that the notary package is not published yet
+        if: github.event_name == 'pull_request' && steps.notary.outputs.status == '404'
+        env:
+          NOTARY_IMAGE: ${{ vars.NOTARY_IMAGE || 'asterfusion/notary' }}
+        run: |
+          echo "::notice::ghcr.io/${NOTARY_IMAGE} has not been published yet (HTTP 404), so notary listing is skipped on this pull request. The image retention dry run still runs. Notary listing resumes once the first signature is pushed."
 
   cleanup:
     name: delete versions past retention

@@ -3315,7 +3315,10 @@ pub fn parse_inbound_request_replaying(
 /// Reasoning replayed by the caller is text entering the model like any
 /// other, so the scan has to see it; the dispatch parse carries it in
 /// `reasoning_content` instead, which the upstream body needs and the
-/// scan text does not double-count. `redacted_thinking`
+/// scan text does not double-count. The same goes for what a conversion
+/// has no place for but Anthropic itself reads: a `document`'s inline text,
+/// `title` and `context`, and replayed `mcp_tool_use` / `mcp_tool_result`
+/// blocks. `redacted_thinking`
 /// carries only the provider's encrypted `data` blob — there is no
 /// plaintext in it for a scan to read, so it contributes nothing here (a
 /// mask-action hit inside either block is forwarded unchanged — see
@@ -3392,7 +3395,7 @@ fn parse_inbound(
             }
             ("system", Some(Value::String(s))) => messages.push(ChatMessage::system(s.clone())),
             ("user", Some(Value::Array(blocks))) => {
-                translate_user_blocks(blocks, markers, &mut messages);
+                translate_user_blocks(blocks, purpose, markers, &mut messages);
             }
             ("assistant", Some(Value::Array(blocks))) => {
                 messages.push(translate_assistant_blocks(blocks, purpose, markers, replay));
@@ -3607,14 +3610,75 @@ fn openai_media_part_from_anthropic(block: &serde_json::Value) -> Option<serde_j
     Some(serde_json::json!({"type": "image_url", "image_url": {"url": url}}))
 }
 
+/// The text of a `document` block, for the scan: its `title` and `context`,
+/// then what a `text` or `content` source holds inline.
+fn document_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+    use serde_json::Value;
+    fn string(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str)
+    }
+    let mut texts: Vec<&str> = [block.get("title"), block.get("context")]
+        .into_iter()
+        .filter_map(string)
+        .collect();
+    if let Some(source) = block.get("source") {
+        match string(source.get("type")) {
+            Some("text") => texts.extend(string(source.get("data"))),
+            Some("content") => texts.extend(content_scan_texts(source.get("content"))),
+            _ => {}
+        }
+    }
+    texts
+}
+
+/// The text of a `search_result` block, for the scan: its `title` and its
+/// content's.
+fn search_result_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+    let title = block.get("title").and_then(serde_json::Value::as_str);
+    let mut texts: Vec<&str> = title.into_iter().collect();
+    texts.extend(content_scan_texts(block.get("content")));
+    texts
+}
+
+/// The texts of a content value the scan reads: a bare string, or its
+/// `text`, `document` and `search_result` blocks.
+fn content_scan_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
+    use serde_json::Value;
+    match content {
+        Some(Value::String(s)) => vec![s],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .flat_map(|block| match block.get("type").and_then(Value::as_str) {
+                Some("text") => block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect(),
+                Some("document") => document_scan_texts(block),
+                Some("search_result") => search_result_scan_texts(block),
+                _ => Vec::new(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Translate one Anthropic assistant `tool_use` block into an OpenAI
-/// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input).
+/// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input). The scan
+/// reads a block no upstream could be sent, and a name in full.
 fn tool_call_from_tool_use(
     block: &serde_json::Value,
+    purpose: InboundUse,
     markers: CacheMarkers,
 ) -> Option<serde_json::Value> {
-    let id = block.get("id").and_then(serde_json::Value::as_str)?;
-    let name = block.get("name").and_then(serde_json::Value::as_str)?;
+    let scan = purpose == InboundUse::Scan;
+    let field = |key| {
+        let value = block.get(key).and_then(serde_json::Value::as_str);
+        value.or(scan.then_some(""))
+    };
+    let id = field("id")?;
+    let name = field("name")?;
+    let name = if scan { name } else { truncate_tool_name(name) };
     let input = block
         .get("input")
         .cloned()
@@ -3624,7 +3688,7 @@ fn tool_call_from_tool_use(
             "id": id,
             "type": "function",
             "function": {
-                "name": truncate_tool_name(name),
+                "name": name,
                 "arguments": input.to_string(),
             }
         }),
@@ -3638,7 +3702,11 @@ fn tool_call_from_tool_use(
 /// text-only array → its concatenated text; an array carrying images or
 /// documents keeps them as content parts — mapped the way a user turn's
 /// are — beside its text parts, for each provider bridge to place.
-fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarkers) -> ChatMessage {
+fn tool_message_from_tool_result(
+    block: &serde_json::Value,
+    purpose: InboundUse,
+    markers: CacheMarkers,
+) -> ChatMessage {
     use serde_json::Value;
     let tool_use_id = block
         .get("tool_use_id")
@@ -3658,6 +3726,20 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
                         if let Some(t) = item.get("text").and_then(Value::as_str) {
                             text.push_str(t);
                             parts.push(serde_json::json!({"type": "text", "text": t}));
+                        }
+                    }
+                    Some("document") if purpose == InboundUse::Scan => {
+                        for t in document_scan_texts(item) {
+                            text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                            has_media = true;
+                        }
+                    }
+                    Some("search_result") if purpose == InboundUse::Scan => {
+                        for t in search_result_scan_texts(item) {
+                            text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                            has_media = true;
                         }
                     }
                     Some("image") | Some("document") => {
@@ -3718,6 +3800,7 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
 /// blocks form the user message itself.
 fn translate_user_blocks(
     blocks: &[serde_json::Value],
+    purpose: InboundUse,
     markers: CacheMarkers,
     out: &mut Vec<ChatMessage>,
 ) {
@@ -3742,6 +3825,20 @@ fn translate_user_blocks(
                     non_text |= marked;
                 }
             }
+            Some("document") if purpose == InboundUse::Scan => {
+                for t in document_scan_texts(block) {
+                    text.push_str(t);
+                    parts.push(serde_json::json!({"type": "text", "text": t}));
+                    non_text = true;
+                }
+            }
+            Some("search_result") if purpose == InboundUse::Scan => {
+                for t in search_result_scan_texts(block) {
+                    text.push_str(t);
+                    parts.push(serde_json::json!({"type": "text", "text": t}));
+                    non_text = true;
+                }
+            }
             Some("image") | Some("document") => {
                 if let Some(p) = openai_media_part_from_anthropic(block) {
                     parts.push(with_marker_of(p, block, markers));
@@ -3754,7 +3851,10 @@ fn translate_user_blocks(
                 }
             }
             Some("tool_result") => {
-                tool_messages.push(tool_message_from_tool_result(block, markers))
+                tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
+            }
+            Some("mcp_tool_result") if purpose == InboundUse::Scan => {
+                tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
             }
             other => {
                 tracing::debug!(
@@ -3830,13 +3930,25 @@ fn translate_assistant_blocks(
                 }
             }
             Some("tool_use") => {
-                if let Some(tc) = tool_call_from_tool_use(block, markers) {
+                if let Some(tc) = tool_call_from_tool_use(block, purpose, markers) {
                     tool_calls.push(tc);
                 } else {
                     tracing::debug!(
                         "dropping malformed tool_use block (missing id/name) on \
                          cross-provider dispatch",
                     );
+                }
+            }
+            Some("mcp_tool_use") if purpose == InboundUse::Scan => {
+                tool_calls.extend(tool_call_from_tool_use(block, purpose, markers));
+            }
+            // Its own line of the scanned text, so it neither joins nor
+            // splits the turn's.
+            Some("mcp_tool_result") if purpose == InboundUse::Scan => {
+                for t in content_scan_texts(block.get("content")) {
+                    text.push('\n');
+                    text.push_str(t);
+                    text.push('\n');
                 }
             }
             Some("thinking") => {
@@ -4198,11 +4310,11 @@ pub struct AnthropicSseEncoder {
     /// The upstream streamed a `refusal`, so the answer ends as one.
     refused: bool,
     /// Stop reason captured at the `finish_reason` chunk while the
-    /// closing `message_delta`/`message_stop` pair is withheld. With
-    /// `stream_options.include_usage` (AISIX-Cloud#790) an OpenAI
-    /// upstream sends its only `usage` frame AFTER the stop chunk;
-    /// emitting the pair at the stop chunk would hand the client
-    /// `output_tokens: 0` and drop the usage frame unread.
+    /// closing `message_delta`/`message_stop` pair is withheld for the
+    /// usage-only frame an OpenAI-compatible upstream sends after it, or
+    /// the end of the stream. Usage reported up to the stop chunk is
+    /// provisional: vLLM with `--enable-force-include-usage` reports a
+    /// running count on every chunk and the cache hit only on the last.
     pending_stop_reason: Option<&'static str>,
     /// Best-known cumulative usage across all chunks. Max semantics —
     /// robust to providers that double-emit usage.
@@ -4217,7 +4329,6 @@ pub struct AnthropicSseEncoder {
     seen_cached_prompt_tokens: u32,
     seen_cache_creation_tokens: u32,
     seen_cache_read_tokens: u32,
-    usage_seen: bool,
     /// The turn's reasoning state another publisher produced, sealed into
     /// the stream for the client to hand back. `None` without a key.
     carrier: Option<StateCarrier>,
@@ -4355,7 +4466,6 @@ impl AnthropicSseEncoder {
             seen_cached_prompt_tokens: 0,
             seen_cache_creation_tokens: 0,
             seen_cache_read_tokens: 0,
-            usage_seen: false,
             carrier: None,
         }
     }
@@ -4382,11 +4492,11 @@ impl AnthropicSseEncoder {
         if self.finished {
             return Vec::new();
         }
+        let trailing_usage = chunk.is_usage_only();
         // A Messages response is one answer.
         let chunk = &*chunk.first_choice_only();
 
         if let Some(u) = chunk.usage.as_ref() {
-            self.usage_seen = true;
             self.seen_input_tokens = self.seen_input_tokens.max(u.prompt_tokens);
             self.input_tokens_reported |= u.reported.prompt;
             self.seen_output_tokens = self.seen_output_tokens.max(u.completion_tokens);
@@ -4402,7 +4512,7 @@ impl AnthropicSseEncoder {
         // `force_finish`). Post-stop chunks carry no renderable
         // content, so nothing else is emitted from here.
         if let Some(reason) = self.pending_stop_reason {
-            if self.usage_seen {
+            if trailing_usage {
                 self.pending_stop_reason = None;
                 return self.closing_pair(reason);
             }
@@ -4665,17 +4775,7 @@ impl AnthropicSseEncoder {
             self.close_open_blocks(&mut events);
             self.flush_carrier(&mut events);
 
-            let stop_reason = anthropic_stop_reason(fr, self.refused);
-            if self.usage_seen {
-                // Usage already known (provider attached it to the stop
-                // chunk or earlier) — close out immediately.
-                events.extend(self.closing_pair(stop_reason));
-            } else {
-                // OpenAI's `stream_options.include_usage` frame arrives
-                // AFTER the stop chunk — withhold the closing pair so
-                // it can carry real token counts.
-                self.pending_stop_reason = Some(stop_reason);
-            }
+            self.pending_stop_reason = Some(anthropic_stop_reason(fr, self.refused));
         }
 
         events
@@ -4786,9 +4886,8 @@ impl AnthropicSseEncoder {
         if self.finished {
             return Vec::new();
         }
-        // A withheld closing pair (stop seen, but the upstream ignored
-        // `stream_options` and never sent a usage frame): flush it with
-        // the real stop reason. Content blocks were already closed at
+        // A withheld closing pair (stop seen, but no usage-only frame
+        // followed): flush it with the real stop reason. Content blocks were already closed at
         // the stop chunk.
         if let Some(reason) = self.pending_stop_reason.take() {
             return self.closing_pair(reason);
@@ -8329,6 +8428,14 @@ mod tests {
         }
     }
 
+    /// The events of the stop chunk and of the end of the stream after it.
+    fn finish(enc: &mut AnthropicSseEncoder, stop: &ChatChunk) -> Vec<AnthropicSseEvent> {
+        let mut events = enc.next_events(stop);
+        assert!(!enc.is_finished());
+        events.extend(enc.force_finish());
+        events
+    }
+
     fn finish_chunk(out_tokens: u32) -> ChatChunk {
         ChatChunk {
             choice_index: 0,
@@ -8378,7 +8485,7 @@ mod tests {
     fn sse_encoder_finish_chunk_after_content_emits_stop_trio() {
         let mut enc = AnthropicSseEncoder::new("msg_01", "alias", 0);
         let _ = enc.next_events(&delta_chunk("hi"));
-        let events = enc.next_events(&finish_chunk(2));
+        let events = finish(&mut enc, &finish_chunk(2));
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         assert_eq!(
             kinds,
@@ -8436,6 +8543,42 @@ mod tests {
         assert_eq!(events[0].data["usage"]["input_tokens"], 17);
         assert_eq!(events[0].data["usage"]["output_tokens"], 23);
         assert!(enc.is_finished());
+    }
+
+    /// vLLM with `--enable-force-include-usage`: every chunk carries a
+    /// running usage without `prompt_tokens_details`, and only the final
+    /// usage-only chunk reports the cache hit.
+    #[test]
+    fn sse_encoder_usage_before_the_trailing_frame_does_not_release_the_close() {
+        let mut enc = AnthropicSseEncoder::new("msg_01", "alias", 0);
+        let mut content = delta_chunk("hi");
+        content.usage = Some(UsageStats::new(4823, 1));
+        let _ = enc.next_events(&content);
+        let mut stop = finish_chunk(8);
+        stop.usage = Some(UsageStats::new(4823, 8));
+        assert_eq!(event_summary(&enc.next_events(&stop)), ["stop 0"]);
+
+        // Usage beside another choice's finish is not the trailing frame.
+        stop.choice_index = 1;
+        assert!(enc.next_events(&stop).is_empty());
+
+        let mut trailing = finish_chunk(8);
+        trailing.finish_reason = None;
+        trailing.usage = Some(UsageStats {
+            cached_prompt_tokens: 4352,
+            ..UsageStats::new(4823, 8)
+        });
+        let events = enc.next_events(&trailing);
+        assert_eq!(event_summary(&events), ["message_delta", "message_stop"]);
+        assert_eq!(
+            events[0].data["usage"],
+            serde_json::json!({
+                "input_tokens": 471,
+                "output_tokens": 8,
+                "cache_read_input_tokens": 4352,
+            })
+        );
+        assert!(enc.force_finish().is_empty());
     }
 
     /// AISIX-Cloud#1074, streaming half of the bridged `/v1/messages`
@@ -8515,7 +8658,8 @@ mod tests {
         let mut stop = delta_chunk("");
         stop.finish_reason = Some(FinishReason::Stop);
         let _ = enc.next_events(&stop);
-        let mut usage_only = delta_chunk("");
+        let mut usage_only = finish_chunk(2);
+        usage_only.finish_reason = None;
         usage_only.usage = Some(UsageStats {
             reported: aisix_gateway::ReportedCounts {
                 prompt: false,
@@ -8597,7 +8741,7 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         };
-        let events = enc.next_events(&stop_with_usage);
+        let events = finish(&mut enc, &stop_with_usage);
         let delta = events
             .iter()
             .find(|e| e.event == "message_delta")
@@ -8611,17 +8755,9 @@ mod tests {
     fn sse_encoder_closing_pair_omits_cache_fields_without_upstream_cache() {
         let mut enc = AnthropicSseEncoder::new("msg_01", "m", 0);
         let _ = enc.next_events(&delta_chunk("ok"));
-        let events = enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "u".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Some(UsageStats::new(17, 23)),
-            service_tier: None,
-            accounting_usage: None,
-        });
+        let mut stop = finish_chunk(23);
+        stop.usage = Some(UsageStats::new(17, 23));
+        let events = finish(&mut enc, &stop);
         let delta = events
             .iter()
             .find(|e| e.event == "message_delta")
@@ -8668,7 +8804,7 @@ mod tests {
         // we still emit message_start + message_delta + message_stop
         // but NOT content_block_start/stop.
         let mut enc = AnthropicSseEncoder::new("msg_01", "alias", 0);
-        let events = enc.next_events(&finish_chunk(0));
+        let events = finish(&mut enc, &finish_chunk(0));
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         assert_eq!(
             kinds,
@@ -8801,7 +8937,7 @@ mod tests {
         let mut enc = AnthropicSseEncoder::new("msg_01", "m", 0);
         enc.next_events(&tool_call_chunk(0, "call_1", "fn_a", "{}"));
         enc.next_events(&tool_call_chunk(1, "call_2", "fn_b", "{}"));
-        let events = enc.next_events(&tool_finish_chunk());
+        let events = finish(&mut enc, &tool_finish_chunk());
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         // Should close both tool blocks, then message_delta + message_stop
         assert_eq!(
@@ -8828,7 +8964,7 @@ mod tests {
         // Tool block should be at index 1 (text was 0)
         assert_eq!(events[0].data["index"], 1);
         // Finish
-        let events = enc.next_events(&tool_finish_chunk());
+        let events = finish(&mut enc, &tool_finish_chunk());
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         // Close text block (0), tool block (1), then message_delta + stop
         assert_eq!(
@@ -8956,7 +9092,7 @@ mod tests {
         assert_eq!(events[2].data["delta"]["thinking"], "step 1");
         events.extend(enc.next_events(&reasoning_chunk(" step 2")));
         events.extend(enc.next_events(&delta_chunk("answer")));
-        events.extend(enc.next_events(&finish_chunk(3)));
+        events.extend(finish(&mut enc, &finish_chunk(3)));
         assert_eq!(
             event_summary(&events),
             [
@@ -8983,7 +9119,7 @@ mod tests {
         let mut events = enc.next_events(&delta_chunk("hm"));
         events.extend(enc.next_events(&reasoning_chunk("think")));
         events.extend(enc.next_events(&tool_call_chunk(0, "c1", "f", "{}")));
-        events.extend(enc.next_events(&tool_finish_chunk()));
+        events.extend(finish(&mut enc, &tool_finish_chunk()));
         assert_eq!(
             event_summary(&events),
             [
@@ -9011,7 +9147,7 @@ mod tests {
         let mut events = enc.next_events(&tool_call_chunk(0, "c1", "f", "{\"tz\":"));
         events.extend(enc.next_events(&reasoning_chunk("hmm")));
         events.extend(enc.next_events(&tool_call_chunk(0, "", "", "\"UTC\"}")));
-        events.extend(enc.next_events(&tool_finish_chunk()));
+        events.extend(finish(&mut enc, &tool_finish_chunk()));
         // The reasoning is held until the tool_use block closes, then
         // written as a thinking block of its own rather than lost.
         assert_eq!(
@@ -9050,7 +9186,7 @@ mod tests {
         let mut events = enc.next_events(&tool_call_chunk(0, "c1", "", ""));
         events.extend(enc.next_events(&reasoning_chunk("think")));
         events.extend(enc.next_events(&tool_call_chunk(0, "", "f", "{}")));
-        events.extend(enc.next_events(&tool_finish_chunk()));
+        events.extend(finish(&mut enc, &tool_finish_chunk()));
         assert_eq!(
             event_summary(&events),
             [

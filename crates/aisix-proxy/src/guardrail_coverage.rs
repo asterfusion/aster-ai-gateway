@@ -190,6 +190,7 @@ pub(crate) const POSTURE: &[(&str, Posture)] = &[
         ),
     ),
     ("/v1/responses", Posture::Enforced),
+    ("/v1/responses/input_tokens", Posture::Enforced),
     ("/v1/audio/transcriptions", Posture::Enforced),
     ("/v1/audio/translations", Posture::Enforced),
     ("/v1/audio/speech", Posture::Enforced),
@@ -197,6 +198,7 @@ pub(crate) const POSTURE: &[(&str, Posture)] = &[
     ("/mcp", Posture::Enforced),
     ("/mcp/", Posture::Enforced),
     ("/mcp/:server", Posture::Enforced),
+    // The output hook runs over the agent's answer too: `a2a_output`'s tests.
     ("/a2a/:agent", Posture::Enforced),
     (
         "/api-ws/v1/inference",
@@ -564,6 +566,30 @@ fn multipart(parts: &[(&str, &str)]) -> String {
     out
 }
 
+/// Every driveable request for a surface: its [`fixture`], and one more for
+/// a method that shares its route.
+fn fixtures(surface: &str) -> Vec<Request<Body>> {
+    let method = surface
+        .strip_suffix("*model_action")
+        .map(|prefix| {
+            prefix
+                .replace(":project", "test")
+                .replace(":location", "us")
+        })
+        .map(|prefix| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("{prefix}census-openai:countTokens"))
+                .header("authorization", format!("Bearer {CALLER}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"contents": [{"parts": [{"text": ""}]}]}).to_string(),
+                ))
+                .unwrap()
+        });
+    fixture(surface).into_iter().chain(method).collect()
+}
+
 /// One driveable request per `Posture::Enforced` surface.
 ///
 /// Bodies are deliberately CONTENTLESS wherever the wire shape allows it —
@@ -658,7 +684,7 @@ pub(crate) fn fixture(surface: &str) -> Option<Request<Body>> {
             surface,
             serde_json::json!({ "model": "census-openai", "query": "", "documents": [""] }),
         ),
-        "/v1/responses" => json(
+        "/v1/responses" | "/v1/responses/input_tokens" => json(
             surface,
             serde_json::json!({ "model": "census-openai", "input": "" }),
         ),
@@ -748,22 +774,25 @@ async fn enforced_surfaces_refuse_a_blocking_guardrail() {
         if !matches!(posture, Posture::Enforced) {
             continue;
         }
-        let Some(request) = fixture(surface) else {
+        let requests = fixtures(surface);
+        if requests.is_empty() {
             missing_fixture.push(*surface);
-            continue;
-        };
-        let response = router
-            .clone()
-            .oneshot(request)
-            .await
-            .expect("router must answer");
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("body must read");
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        if !refused_by_guardrail(&body) {
-            not_refused.push(format!("{surface} -> {status}: {body}"));
+        }
+        for request in requests {
+            let uri = request.uri().clone();
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("router must answer");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body must read");
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            if !refused_by_guardrail(&body) {
+                not_refused.push(format!("{uri} -> {status}: {body}"));
+            }
         }
     }
 
@@ -802,56 +831,55 @@ async fn an_enforced_surface_reports_the_refusal_it_makes() {
         if !matches!(posture, Posture::Enforced) {
             continue;
         }
-        let Some(request) = fixture(surface) else {
-            // `enforced_surfaces_refuse_a_blocking_guardrail` owns the
-            // missing-fixture complaint; do not duplicate it here.
-            continue;
-        };
-        let (router, mut rx) = census_router_with_usage();
-        let response = router.oneshot(request).await.expect("router must answer");
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("body must read");
-        if !refused_by_guardrail(&String::from_utf8_lossy(&bytes)) {
-            // Ditto: a surface that did not refuse is the sibling test's
-            // finding, and reporting it twice buries the new one.
-            continue;
-        }
+        // `enforced_surfaces_refuse_a_blocking_guardrail` owns the
+        // missing-fixture complaint; do not duplicate it here.
+        for request in fixtures(surface) {
+            let (router, mut rx) = census_router_with_usage();
+            let response = router.oneshot(request).await.expect("router must answer");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body must read");
+            if !refused_by_guardrail(&String::from_utf8_lossy(&bytes)) {
+                // Ditto: a surface that did not refuse is the sibling test's
+                // finding, and reporting it twice buries the new one.
+                continue;
+            }
 
-        // Drained on a short timeout rather than counted — how many events
-        // a surface emits is its own business, and pinning it here would
-        // make this file fail for reasons that are not the flag.
-        let mut events = Vec::new();
-        while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
-        {
-            events.push(event);
-        }
+            // Drained on a short timeout rather than counted — how many events
+            // a surface emits is its own business, and pinning it here would
+            // make this file fail for reasons that are not the flag.
+            let mut events = Vec::new();
+            while let Ok(Some(event)) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
+            {
+                events.push(event);
+            }
 
-        if events.is_empty() {
-            wrong.push(format!("{surface}: refused but emitted no usage event"));
-            continue;
-        }
-        if !events.iter().any(|e| e.guardrail_blocked) {
-            wrong.push(format!(
-                "{surface}: emitted {} usage event(s), none marked guardrail_blocked",
-                events.len(),
-            ));
-            continue;
-        }
-        // No surface is exempt here, `/a2a` included —
-        // `guardrail_blocked_telemetry` has to exempt it because its
-        // counters are the gateway's own reading of the request text,
-        // filled before the chain runs, and that file's fixtures carry
-        // real text. These are contentless by construction, so zero is
-        // the honest answer on every one of them and an exemption would
-        // protect nothing while hiding a surface that started billing.
-        for event in &events {
-            if event.prompt_tokens != 0 || event.completion_tokens != 0 {
+            if events.is_empty() {
+                wrong.push(format!("{surface}: refused but emitted no usage event"));
+                continue;
+            }
+            if !events.iter().any(|e| e.guardrail_blocked) {
                 wrong.push(format!(
-                    "{surface}: refused request billed {}+{} tokens",
-                    event.prompt_tokens, event.completion_tokens,
+                    "{surface}: emitted {} usage event(s), none marked guardrail_blocked",
+                    events.len(),
                 ));
+                continue;
+            }
+            // No surface is exempt here, `/a2a` included —
+            // `guardrail_blocked_telemetry` has to exempt it because its
+            // counters are the gateway's own reading of the request text,
+            // filled before the chain runs, and that file's fixtures carry
+            // real text. These are contentless by construction, so zero is
+            // the honest answer on every one of them and an exemption would
+            // protect nothing while hiding a surface that started billing.
+            for event in &events {
+                if event.prompt_tokens != 0 || event.completion_tokens != 0 {
+                    wrong.push(format!(
+                        "{surface}: refused request billed {}+{} tokens",
+                        event.prompt_tokens, event.completion_tokens,
+                    ));
+                }
             }
         }
     }
@@ -1047,6 +1075,169 @@ async fn a_bypassed_surface_reports_the_bypass() {
         "a guardrail that failed OPEN must say so on every enforced surface's usage event \
          (usage_events.guardrail_bypassed_reason) — otherwise an unscreened request is \
          indistinguishable from a screened one:\n  {}",
+        wrong.join("\n  "),
+    );
+}
+
+/// Text a `pii` row masks, put into a fixture by [`fixture_with_text`].
+const MASKED_TEXT: &str = "write to jane@example.com";
+
+/// [`fixture`] with [`MASKED_TEXT`] where the surface takes caller text it
+/// can rewrite; `None` where it has no such place. One place only, so the
+/// expected count is the same everywhere.
+async fn fixture_with_text(surface: &str) -> Option<Request<Body>> {
+    // None of these bodies is ever rewritten, so no mask is ever applied.
+    if matches!(
+        surface,
+        "/v1/batches" | "/v1/fine_tuning/jobs" | "/v1/videos"
+    ) {
+        return None;
+    }
+    let (parts, body) = fixture(surface)?.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.expect("fixture");
+    let body = String::from_utf8(bytes.to_vec()).expect("fixtures are text");
+    let body = match surface {
+        "/v1/images/edits" | "/v1/audio/transcriptions" | "/v1/audio/translations" => body.replace(
+            &format!("--{MULTIPART_BOUNDARY}--"),
+            &format!(
+                "--{MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; \
+                 name=\"prompt\"\r\n\r\n{MASKED_TEXT}\r\n--{MULTIPART_BOUNDARY}--"
+            ),
+        ),
+        "/mcp" | "/mcp/" | "/mcp/:server" => body.replace(
+            r#""arguments":{}"#,
+            &format!(r#""arguments":{{"q":"{MASKED_TEXT}"}}"#),
+        ),
+        "/a2a/:agent" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "message/send",
+            "params": { "message": {
+                "role": "user",
+                "messageId": "m-1",
+                "parts": [{ "kind": "text", "text": MASKED_TEXT }],
+            }},
+        })
+        .to_string(),
+        _ => body.replacen(r#""""#, &format!(r#""{MASKED_TEXT}""#), 1),
+    };
+    assert!(body.contains(MASKED_TEXT), "{surface}: no text placed");
+    Some(Request::from_parts(parts, Body::from(body)))
+}
+
+/// Drive `request` against `row` and return the response status and the
+/// usage events it filed.
+async fn events_of(
+    row: serde_json::Value,
+    request: Request<Body>,
+) -> (axum::http::StatusCode, Vec<UsageEvent>) {
+    let (router, mut rx) = census_router_with(row);
+    let response = router.oneshot(request).await.expect("router must answer");
+    let status = response.status();
+    axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body must read");
+    let mut events = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
+    {
+        events.push(event);
+    }
+    (status, events)
+}
+
+/// A request the upstream failed reports what the input checks had found, on
+/// one of its events and on that one only: a monitor-mode hit is the whole
+/// result of a staged row, and a caller cannot see it is missing.
+///
+/// Every census upstream points nowhere, so every surface here fails after
+/// its checks ran.
+#[tokio::test]
+async fn a_failed_surface_reports_its_monitor_hits_once() {
+    let mut wrong = Vec::new();
+    for (surface, posture) in POSTURE {
+        if !matches!(posture, Posture::Enforced) {
+            continue;
+        }
+        for request in fixtures(surface) {
+            let row = serde_json::json!({
+                "name": GUARDRAIL_ROW,
+                "enabled": true,
+                "kind": "custom",
+                "hook_point": "input",
+                "enforcement_mode": "monitor",
+                "script": BLOCK_EVERYTHING,
+                "timeout_ms": 5000,
+            });
+            let (status, events) = events_of(row, request).await;
+            let hits: Vec<Vec<&str>> = events
+                .iter()
+                .map(|e| {
+                    e.guardrail_monitor_hits
+                        .iter()
+                        .map(|h| h.action.as_str())
+                        .collect()
+                })
+                .collect();
+            let carrying: Vec<_> = hits.iter().filter(|h| !h.is_empty()).collect();
+            if carrying != [&vec!["would_block"]] {
+                wrong.push(format!("{surface} ({status}): {hits:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "want one event with one would_block hit:\n  {}",
+        wrong.join("\n  "),
+    );
+}
+
+/// The mask half: `redacted_entity_counts` and the `masked` enforced hit are
+/// two readings of one fact, so a failed request reports both or neither.
+#[tokio::test]
+async fn a_failed_surface_reports_its_mask_counts_once() {
+    let mut wrong = Vec::new();
+    let mut driven = 0;
+    for (surface, posture) in POSTURE {
+        if !matches!(posture, Posture::Enforced) {
+            continue;
+        }
+        let Some(request) = fixture_with_text(surface).await else {
+            continue;
+        };
+        driven += 1;
+        let row = serde_json::json!({
+            "name": GUARDRAIL_ROW,
+            "enabled": true,
+            "kind": "pii",
+            "hook_point": "input",
+            "detectors": [{ "type": "email", "action": "mask" }],
+        });
+        let (status, events) = events_of(row, request).await;
+        let carrying: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                !e.redacted_entity_counts.is_empty() || !e.guardrail_enforced_hits.is_empty()
+            })
+            .collect();
+        let want = std::collections::BTreeMap::from([("email".to_string(), 1u32)]);
+        let agrees = matches!(carrying.as_slice(), [e]
+            if e.redacted_entity_counts == want
+                && e.guardrail_enforced_hits.len() == 1
+                && e.guardrail_enforced_hits[0].action == "masked"
+                && e.guardrail_enforced_hits[0].counts == want);
+        if !agrees {
+            let got: Vec<_> = events
+                .iter()
+                .map(|e| (&e.redacted_entity_counts, &e.guardrail_enforced_hits))
+                .collect();
+            wrong.push(format!("{surface} ({status}): {got:?}"));
+        }
+    }
+    assert!(driven > 10, "only {driven} surfaces were driven");
+    assert!(
+        wrong.is_empty(),
+        "want one event with email: 1 in both readings:\n  {}",
         wrong.join("\n  "),
     );
 }

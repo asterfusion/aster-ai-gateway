@@ -107,10 +107,18 @@ use etcd_client::{Certificate, ConnectOptions, Identity, TlsOptions};
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// What `--version` reports: the build version, and in the FIPS build the
+/// FIPS module it runs on.
+static VERSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| match aisix_gateway::tls_policy::fips_module() {
+        Some(module) => format!("{} ({module})", *aisix_core::BUILD_VERSION),
+        None => aisix_core::BUILD_VERSION.clone(),
+    });
+
 #[derive(Debug, Parser)]
 #[command(
     name = "aisix",
-    version = aisix_core::BUILD_VERSION.as_str(),
+    version = VERSION.as_str(),
     about = "AISIX gateway",
     subcommand_negates_reqs = true
 )]
@@ -180,20 +188,19 @@ const CONTROL_RUNTIME_THREADS: usize = 2;
 /// every time.
 const LOG_FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 
-fn main() -> anyhow::Result<()> {
-    // Install the process-level rustls CryptoProvider before anything
-    // else touches TLS. rustls 0.23 dropped implicit provider selection
-    // and panics at first use when both `aws-lc-rs` and `ring` features
-    // are reachable (or neither is) — which is the case here through
-    // transitive deps on reqwest + etcd-client + tokio-rustls.
-    //
-    // We pick aws-lc-rs because it's the upstream default as of
-    // rustls 0.23, FIPS-capable, and what every compiled-in crate
-    // already depends on transitively. Falls back to ring only if
-    // the process somehow has a provider installed already (idempotent).
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
+pub fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // Every path installs the process-level rustls CryptoProvider before
+    // anything touches TLS. rustls 0.23 dropped implicit provider
+    // selection and panics at first use when both `aws-lc-rs` and `ring`
+    // features are reachable (or neither is) — which is the case here
+    // through transitive deps on reqwest + etcd-client + tokio-rustls.
+    // The subcommands take the library default; the gateway takes the one
+    // `upstream.tls` configures, once the config is read.
+    if cli.command.is_some() {
+        let _ = aisix_gateway::tls_policy::base_provider().install_default();
+    }
 
     // Subcommands run without loading the bootstrap config or booting
     // any listener.
@@ -228,6 +235,8 @@ fn main() -> anyhow::Result<()> {
     // the runtime serving proxy traffic at all.
     let cfg = Config::load_from_path(Some(&config_path))
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
+    aisix_gateway::tls_policy::install_process_default(&cfg)
+        .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
@@ -244,6 +253,13 @@ async fn async_main(cfg: Config) -> anyhow::Result<()> {
     // `observability_exporters` entry (kind = otlp_http) resolved from the
     // live resource snapshot, not a boot-time pipeline.
     init_tracing(&cfg.observability).map_err(|e| anyhow::anyhow!("tracing init failed: {e}"))?;
+    if let Some(module) = aisix_gateway::tls_policy::fips_module() {
+        tracing::info!(
+            target: aisix_obs::FIPS_STATUS_TARGET,
+            module = %module,
+            "FIPS 140-3 mode is on: TLS and the gateway's own cryptography run on {module}"
+        );
+    }
 
     // Keys that name no setting, and setting values that do nothing. Warned
     // about only now, because the subscriber above is what makes a warning
@@ -1212,6 +1228,19 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let cache = Some(cache_backends);
 
     aisix_proxy::configure_estimate_pool(&cfg.proxy);
+    // Live guardrail index: resolves per-request chains from
+    // attachment scope + priority, rebuilt as part of each configuration
+    // apply that changes a guardrail or an attachment. Dashboard
+    // mutations (`/guardrails` and `/guardrail_attachments` CRUD)
+    // take effect within one watch tick. Empty attachment table →
+    // every resolved chain is empty (no-op). See
+    // `aisix_guardrails::LiveGuardrailIndex`.
+    //
+    // `bedrock_endpoint_url` is the deployment-wide override for
+    // kind=bedrock guardrails; empty string is normalized to
+    // `None` so a `docker run -e AISIX_BEDROCK_ENDPOINT_URL=`
+    // doesn't accidentally redirect Bedrock calls into thin air.
+    let bedrock_endpoint_url = cfg.bedrock_endpoint_url.clone().filter(|s| !s.is_empty());
     let mut proxy_state = ProxyState::with_components(
         snapshot_handle.clone(),
         hub.clone(),
@@ -1219,6 +1248,15 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         metrics.clone(),
         cache.clone(),
         &cfg.proxy,
+        |embedder| {
+            aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
+                snapshot_handle.clone(),
+                bedrock_endpoint_url,
+                Some(metrics.clone()),
+                embedder,
+                Some(config_status.clone()),
+            )
+        },
     );
     proxy_state.managed = cfg.managed.is_managed();
     // Wire the prometheus emit/drop counters into the sink (#408)
@@ -1252,30 +1290,6 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     proxy_state = proxy_state.with_default_retries(cfg.upstream.retries);
     proxy_state =
         proxy_state.with_default_timeouts(cfg.upstream.timeout_ms, cfg.upstream.stream_timeout_ms);
-    // Live guardrail index: resolves per-request chains from
-    // attachment scope + priority, rebuilding lazily whenever the
-    // etcd watch supervisor stores a fresh snapshot. Dashboard
-    // mutations (`/guardrails` and `/guardrail_attachments` CRUD)
-    // take effect within one watch tick. Empty attachment table →
-    // every resolved chain is empty (no-op). See
-    // `aisix_guardrails::LiveGuardrailIndex`.
-    //
-    // `bedrock_endpoint_url` is the deployment-wide override for
-    // kind=bedrock guardrails; empty string is normalized to
-    // `None` so a `docker run -e AISIX_BEDROCK_ENDPOINT_URL=`
-    // doesn't accidentally redirect Bedrock calls into thin air.
-    let bedrock_endpoint_url = cfg.bedrock_endpoint_url.clone().filter(|s| !s.is_empty());
-    let guardrail_metrics_sink = proxy_state.metrics.clone();
-    let guardrail_embedder = proxy_state.guardrail_embedder();
-    proxy_state = proxy_state.with_guardrail_index(
-        aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
-            snapshot_handle.clone(),
-            bedrock_endpoint_url,
-            Some(guardrail_metrics_sink),
-            guardrail_embedder,
-            Some(config_status.clone()),
-        ),
-    );
     // Heartbeat worker — spawned after proxy_state exists so it can read
     // the exporter fan-out's delivery counters. Each tick reports:
     //   - rejected_resources: loader + runtime-build rejections (#115, #1084)
@@ -1358,6 +1372,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     );
 
     // Clone shared trackers before consuming proxy_state in build_router.
+    let exporter_fan_out = proxy_state.otlp_fan_out.clone();
     let health_tracker = proxy_state.health.clone();
     let livez_state = proxy_state.livez.clone();
     let runtime_status_tracker = proxy_state.runtime_status.clone();
@@ -1483,16 +1498,18 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         let admin_router = aisix_admin::build_router(admin_state);
 
         let admin_addr: std::net::SocketAddr = cfg.admin.addr.parse()?;
-        let admin_tls = cfg.admin.tls.clone();
+        // Bound here, not in the task, for the reason given at the metrics
+        // listener below.
+        let admin_listener = bind_listener(admin_addr)
+            .map_err(|e| anyhow::anyhow!("admin listener bind {admin_addr} failed: {e}"))?;
         Some(tokio::spawn(serve_http(
+            admin_listener,
             admin_addr,
             admin_router,
-            admin_tls,
+            cfg.admin.tls.clone(),
             downstream_idle_timeout,
             shutdown.clone(),
             "admin",
-            None,
-            None,
         )))
     } else {
         // Drop unused shared components so the compiler can see they
@@ -1516,14 +1533,12 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         if prom.enabled {
             let metrics_addr: std::net::SocketAddr = prom.addr.parse()?;
             // Fail boot loudly if the metrics port is unavailable, rather
-            // than silently serving no metrics until shutdown — the
-            // listener is spawned and only joined post-shutdown, so a
-            // swallowed bind error would leave the gateway looking healthy
-            // while every scrape gets connection-refused (the exact
-            // observability gap this listener exists to close). `serve_http`
-            // re-binds; the brief gap before re-bind is benign for a boot
-            // probe.
-            std::net::TcpListener::bind(metrics_addr)
+            // than leaving the gateway looking healthy while every scrape
+            // gets connection-refused: the task is only joined after
+            // shutdown. The task serves this very socket — released and
+            // bound again in the task, the address could go to another
+            // listener of this process in between.
+            let metrics_listener = bind_listener(metrics_addr)
                 .map_err(|e| anyhow::anyhow!("metrics listener bind {metrics_addr} failed: {e}"))?;
             let metrics_router = aisix_admin::metrics_router(
                 metrics.clone(),
@@ -1532,69 +1547,18 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 status_models_state,
             );
             Some(tokio::spawn(serve_http(
+                metrics_listener,
                 metrics_addr,
                 metrics_router,
                 None,
                 downstream_idle_timeout,
                 shutdown.clone(),
                 "metrics",
-                None,
-                None,
             )))
         } else {
             None
         }
     };
-
-    // Diagnostics listener (`GET /debug/pprof/heap`), loopback by default.
-    // Unlike the metrics listener a bind failure is not fatal: a second
-    // gateway on the same host network would otherwise refuse to start
-    // over a port it may never use.
-    let debug = &cfg.observability.debug;
-    if debug.enabled {
-        let debug_addr: std::net::SocketAddr = debug.addr.parse()?;
-        if !debug_addr.ip().is_loopback() {
-            tracing::warn!(
-                addr = %debug_addr,
-                "observability.debug.addr is not a loopback address; GET /debug/pprof/heap \
-                 is unauthenticated and costs seconds of CPU per request — restrict access \
-                 at the network layer"
-            );
-        }
-        match std::net::TcpListener::bind(debug_addr) {
-            Ok(probe) => {
-                drop(probe);
-                let router = aisix_admin::debug_router(
-                    metrics.clone(),
-                    aisix_obs::heap_profile::scratch_dir(
-                        &cfg.observability.heap_profiling.auto_dump,
-                    ),
-                );
-                let shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = serve_http(
-                        debug_addr,
-                        router,
-                        None,
-                        downstream_idle_timeout,
-                        shutdown,
-                        "debug",
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        tracing::error!(%error, "debug listener stopped");
-                    }
-                });
-            }
-            Err(error) => tracing::error!(
-                %error,
-                addr = %debug_addr,
-                "debug listener bind failed; heap profiles are unavailable over HTTP"
-            ),
-        }
-    }
 
     // Step 9: bind + serve the proxy, once a configuration has been
     // applied. Admin is handled above.
@@ -1633,15 +1597,79 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // address that is unusable, and certificate material that cannot be
     // loaded. Without this a typo'd cert path or an occupied port stops being
     // a boot failure and becomes an exit at an arbitrary later moment — or
-    // never, on a gateway still waiting for its first configuration. Same
-    // pattern, and the same benign re-bind gap, as the metrics listener's
-    // probe above.
-    for bind in &proxy_binds {
-        let addr = &bind.addr;
-        std::net::TcpListener::bind(addr)
+    // never, on a gateway still waiting for its first configuration.
+    //
+    // Unlike the listeners above, the probes are released again: a client
+    // must get connection refused until the gate opens, not a place in a
+    // backlog nobody accepts from. The admin and metrics listeners already
+    // hold their addresses, so sharing one with them always fails here.
+    //
+    // Overlapping proxy listeners (`0.0.0.0:P` and `127.0.0.1:P`) can share a
+    // port only through thread-per-core's `SO_REUSEPORT`. Without it their
+    // probes are held together, so the overlap fails here too.
+    let mut probes = Vec::new();
+    for ListenerBind { addr, .. } in &proxy_binds {
+        let probe = bind_listener(*addr)
             .map_err(|e| anyhow::anyhow!("proxy listener bind {addr} failed: {e}"))?;
+        if proxy_workers.is_none() {
+            probes.push(probe);
+        }
+    }
+    drop(probes);
+    for bind in &proxy_binds {
         if let Some(tls) = bind.tls.as_ref() {
             downstream_tls_acceptor(tls, &bind.tls_field).await?;
+        }
+    }
+
+    // Diagnostics listener (`GET /debug/pprof/heap`), loopback by default.
+    // Unlike the metrics listener a bind failure is not fatal: a second
+    // gateway on the same host network would otherwise refuse to start
+    // over a port it may never use.
+    let debug = &cfg.observability.debug;
+    if debug.enabled {
+        let debug_addr: std::net::SocketAddr = debug.addr.parse()?;
+        if !debug_addr.ip().is_loopback() {
+            tracing::warn!(
+                addr = %debug_addr,
+                "observability.debug.addr is not a loopback address; GET /debug/pprof/heap \
+                 is unauthenticated and costs seconds of CPU per request — restrict access \
+                 at the network layer"
+            );
+        }
+        // The proxy listeners bind only once the gate opens, so probe them
+        // again with this socket in place: on a shared address it is this
+        // listener that gives way. One at a time, because proxy listeners
+        // may overlap each other under thread-per-core.
+        let bound = bind_listener(debug_addr).and_then(|listener| {
+            for bind in &proxy_binds {
+                bind_listener(bind.addr)?;
+            }
+            Ok(listener)
+        });
+        match bound {
+            Ok(debug_listener) => {
+                let router = aisix_admin::debug_router(
+                    metrics.clone(),
+                    aisix_obs::heap_profile::scratch_dir(
+                        &cfg.observability.heap_profiling.auto_dump,
+                    ),
+                );
+                tokio::spawn(serve_http(
+                    debug_listener,
+                    debug_addr,
+                    router,
+                    None,
+                    downstream_idle_timeout,
+                    shutdown.clone(),
+                    "debug",
+                ));
+            }
+            Err(error) => tracing::error!(
+                %error,
+                addr = %debug_addr,
+                "debug listener bind failed; heap profiles are unavailable over HTTP"
+            ),
         }
     }
     let proxy_addrs = proxy_binds
@@ -1684,6 +1712,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     // Step 10: shutdown coordinator. Whichever of (signal, proxy, admin)
     // completes first triggers the rest.
+    let background_usage = livez_state.clone();
     let signal_task = tokio::spawn(wait_for_signal(
         cancel_tx.clone(),
         retire_tx,
@@ -1691,9 +1720,25 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         Duration::from_secs(cfg.shutdown.min_drain_secs),
     ));
 
-    telemetry::stop_after(proxy_serve, &usage_stop_tx)
+    // Work a request handed off to emit its usage later (a completed
+    // batch's attribution) still owes that event to both usage streams, so
+    // they close only once it has finished or its bound has passed. Under
+    // `proxy.thread_per_core` the workers already waited for it before
+    // their runtimes stopped, and this returns at once.
+    let serving = async move {
+        let served = proxy_serve.await;
+        background_usage.finish_background().await;
+        served
+    };
+    telemetry::stop_after(serving, &usage_stop_tx)
         .await
         .map_err(|e| anyhow::anyhow!("proxy serve error: {e}"))?;
+    // Same moment as the control-plane usage stream above, and for the same
+    // reason: a request served during the drain, or a Realtime session that
+    // closed in it, has only just handed its event to an exporter pipeline,
+    // and pipelines flush on an interval. Awaited with the other workers
+    // below, so its bound overlaps theirs rather than adding to them.
+    let exporters_drained = tokio::spawn(async move { exporter_fan_out.shutdown().await });
     if let Some(handle) = admin_serve_handle {
         match handle.await {
             Ok(Ok(())) => {}
@@ -1719,6 +1764,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     if let Some(task) = telemetry_task {
         let _ = task.await;
     }
+    let _ = exporters_drained.await;
     let _ = metrics_upkeep_task.await;
     let _ = background_check_task.await;
     tracing::info!("aisix shut down cleanly");
@@ -2307,8 +2353,8 @@ fn upstream_http_config(
     fn secs(v: u64) -> Option<Duration> {
         (v > 0).then(|| Duration::from_secs(v))
     }
-    let tls = aisix_gateway::TlsSettings::load("upstream.tls", &cfg.tls)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tls =
+        aisix_gateway::TlsSettings::load_upstream(&cfg.tls).map_err(|e| anyhow::anyhow!("{e}"))?;
     if !tls.verify {
         tracing::warn!(
             "upstream.tls.verify is false: upstream certificates are NOT checked, so any \
@@ -2747,32 +2793,50 @@ async fn await_first_config(
 /// expose; and retiring a connection WITHOUT closing the listener needs
 /// the connection future (AISIX-Cloud#1395), which `axum_server` owns
 /// internally and only retires together with the listener.
-#[allow(clippy::too_many_arguments)]
+///
+/// This is the single-listener form behind the admin, metrics and debug
+/// surfaces. It takes a socket the boot path has already bound, and logs its
+/// own failure: the task it runs in is not joined before shutdown.
 async fn serve_http(
+    listener: std::net::TcpListener,
     addr: std::net::SocketAddr,
     router: axum::Router,
     tls: Option<aisix_core::TlsConfig>,
     idle_timeout: Option<Duration>,
     shutdown: ShutdownWatch,
     label: &'static str,
-    workers: Option<usize>,
-    drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
 ) -> anyhow::Result<()> {
-    serve_listeners(
-        vec![ListenerBind {
-            addr,
+    let served = async {
+        let tls = match tls {
+            Some(tls) => Some(downstream_tls_acceptor(&tls, &format!("{label}.tls")).await?),
+            None => None,
+        };
+        log_listening(addr, label, tls.is_some());
+        accept_loop(
+            listener,
+            router,
             tls,
-            tls_field: format!("{label}.tls"),
-        }],
-        router,
-        idle_timeout,
-        shutdown,
-        label,
-        workers,
-        drain,
-        None,
-    )
-    .await
+            idle_timeout,
+            shutdown,
+            label,
+            None,
+            None,
+        )
+        .await
+    }
+    .await;
+    if let Err(error) = &served {
+        tracing::error!(%error, %addr, label, "listener stopped");
+    }
+    served
+}
+
+fn log_listening(addr: std::net::SocketAddr, label: &'static str, tls: bool) {
+    if tls {
+        tracing::info!(%addr, label, "aisix listening (https)");
+    } else {
+        tracing::info!(%addr, label, "aisix listening (http)");
+    }
 }
 
 /// One listener to bind: its address, its optional TLS material, and the
@@ -2789,8 +2853,8 @@ struct ListenerBind {
 /// One router and one application state across the set, so which port a
 /// request arrived on changes nothing but the scheme — that is what lets
 /// a deployment answer HTTPS and plaintext HTTP at the same time
-/// (`proxy.listeners`, AISIX-Cloud#1662). The admin and metrics surfaces
-/// pass a single element through [`serve_http`].
+/// (`proxy.listeners`, AISIX-Cloud#1662). The admin, metrics and debug
+/// surfaces go through [`serve_http`] instead.
 #[allow(clippy::too_many_arguments)]
 async fn serve_listeners(
     binds: Vec<ListenerBind>,
@@ -2836,10 +2900,7 @@ async fn serve_listeners(
     for (addr, tls) in resolved {
         let listener = bind_listener(addr)
             .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
-        match tls {
-            None => tracing::info!(%addr, label, "aisix listening (http)"),
-            Some(_) => tracing::info!(%addr, label, "aisix listening (https)"),
-        }
+        log_listening(addr, label, tls.is_some());
         listeners.push((listener, tls));
     }
 
@@ -2920,25 +2981,18 @@ async fn downstream_tls_acceptor(
         .map_err(|e| failed(e.to_string()))?
         .ok_or_else(|| failed("no private key in key_file".to_string()))?;
 
-    let mut config = if tls.post_quantum_key_exchange {
-        rustls::ServerConfig::builder_with_provider(
-            aisix_gateway::upstream_tls::default_crypto_provider(),
-        )
-        .with_safe_default_protocol_versions()
-        .map_err(|e| failed(e.to_string()))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| failed(e.to_string()))?
-    } else {
-        rustls::ServerConfig::builder_with_provider(
-            aisix_gateway::upstream_tls::classical_crypto_provider(),
-        )
-        .with_safe_default_protocol_versions()
-        .map_err(|e| failed(e.to_string()))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| failed(e.to_string()))?
-    };
+    let policy = aisix_gateway::tls_policy::TlsPolicy::for_listener(field, tls)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        policy.provider_arc(tls.post_quantum_key_exchange),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| failed(e.to_string()))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| failed(e.to_string()))?;
+    aisix_gateway::tls_policy::require_fips(field, config.fips())
+        .map_err(|e| anyhow::anyhow!(e))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }
@@ -3647,6 +3701,12 @@ fn run_tpc_worker(
         // reported rather than parked.
         if served.is_ok() && *shutdown.cancel.borrow() {
             all_served.wait().await;
+            // A task a request spawned to emit its usage later runs on this
+            // runtime; it would die with it. Every worker waits for all of
+            // them, for the same shared-connection reason as above.
+            if let Some(drain) = &drain {
+                drain.finish_background().await;
+            }
         }
         served
     })
@@ -5537,6 +5597,8 @@ managed:
                         cert_file: cert_path.to_string_lossy().into_owned(),
                         key_file: key_path.to_string_lossy().into_owned(),
                         post_quantum_key_exchange: true,
+                        min_version: None,
+                        key_exchange_groups: None,
                     };
                     let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
                     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -5586,6 +5648,8 @@ managed:
                         cert_file: cert_path.to_string_lossy().into_owned(),
                         key_file: key_path.to_string_lossy().into_owned(),
                         post_quantum_key_exchange: false,
+                        min_version: None,
+                        key_exchange_groups: None,
                     };
                     let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
                     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

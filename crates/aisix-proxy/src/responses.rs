@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use crate::answer_finish::AnswerFinish;
 use crate::attempt::{
     attempt_error_from_proxy, attempt_reached_upstream, ms_since, AttemptInfo, AttemptRecord,
     RoutingTelemetry,
@@ -141,12 +142,12 @@ impl From<ProxyError> for ResponsesDispatchError {
 /// the ones below.
 #[derive(Default, Clone)]
 struct ResponseUsage {
-    /// `true` once the upstream stream reached EOF, i.e. the response was
-    /// delivered in full. Stays `false` when the consumer went away first,
+    /// `true` once the upstream stream reached EOF and nothing of it is held
+    /// back, i.e. the response was delivered in full. Stays `false` when the consumer went away first,
     /// which is what the telemetry closure turns into `499`.
     ///
-    /// Set at upstream EOF rather than after the end-of-stream guardrail
-    /// scan: SDK clients routinely close right after the terminal frame and
+    /// Without a hold, set at upstream EOF rather than after the end-of-stream
+    /// guardrail scan: SDK clients routinely close right after the terminal frame and
     /// drop this generator at that await, and such a request was delivered
     /// in full — marking it later would report it as abandoned.
     reached_end: bool,
@@ -231,9 +232,14 @@ pub async fn responses(
             );
         }
     };
-    // Before anything reads the body: no gateway context tag may reach a
-    // guardrail, a log, or an upstream.
-    let affinity = crate::responses_affinity::ContextAffinity::unwrap_request(&mut body);
+    // One snapshot for the whole request (#941) — see `embeddings`.
+    let snapshot = state.load_dispatch_snapshot();
+    // Before anything reads the body: no gateway context tag or sealed id
+    // may reach a guardrail, a log, or an upstream.
+    let (affinity, opened) = crate::responses_affinity::ContextAffinity::open_request(
+        &mut body,
+        &crate::job_ids::IdOpener::new(&state, &snapshot, &auth),
+    );
     let request_id = client.request_id.clone();
     crate::span_facts::note_request(
         &client,
@@ -270,14 +276,13 @@ pub async fn responses(
     // ENFORCE-mode audit handle (AISIX-Cloud#1330 / #1024), same lifecycle
     // again — read back by whichever emit below is the terminal one.
     let mut audit = crate::usage_attr::GuardrailAudit::default();
-    // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.load_dispatch_snapshot();
     match dispatch(
         &state,
         &snapshot,
         &auth,
         &mut body,
         &affinity,
+        opened,
         &request_id,
         started,
         &client,
@@ -576,6 +581,8 @@ async fn dispatch(
     body: &mut Value,
     // The context tags `responses` removed from `body`.
     affinity: &crate::responses_affinity::ContextAffinity,
+    // Whether the caller may use the stored objects `body` names.
+    opened: Result<(), ProxyError>,
     request_id: &str,
     // Request-scoped clock + downstream client attribution, threaded so the
     // streaming path's Drop guard can stamp latency + client IP/UA on the
@@ -613,6 +620,7 @@ async fn dispatch(
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
+    opened?;
 
     // #719: /v1/responses must run input guardrails like /v1/chat/completions
     // and /v1/messages. Before this, user input reached the upstream without
@@ -743,13 +751,14 @@ async fn dispatch(
             target_filter: Some(crate::routing::TargetFilter::Responses {
                 additional_tools: declares_additional_tools,
             }),
+            counting: false,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
             metadata: body.get("metadata"),
-            create_pins: true,
+            updates_pins: true,
         },
     )
     .await;
@@ -775,6 +784,7 @@ async fn dispatch(
     // has arrived under `stream_timeout` (#554) — so the 200 is committed to
     // exactly one target and a slow first chunk fails over.
     let mut last_err: Option<ProxyError> = None;
+    let sealer = crate::job_ids::ResponseSealer::new(state, snapshot, auth);
     let mut target_gate = crate::quota::TargetGate::new(
         plan.quota_parent(&model_entry),
         &model_name,
@@ -902,7 +912,7 @@ async fn dispatch(
                         state,
                         snapshot,
                         native_body.as_ref().unwrap_or(attempt_body),
-                        mark,
+                        mark.sealed(sealer.clone(), &target.model.display_name),
                         &target.model,
                         &target.id,
                         timeouts,
@@ -1077,7 +1087,7 @@ async fn dispatch(
 /// message. Roles are preserved so the guardrail's user-vs-all message
 /// selection behaves the same as on /v1/chat/completions.
 /// <https://platform.openai.com/docs/api-reference/responses/create>
-fn responses_input_to_chat(model: &str, body: &Value) -> ChatFormat {
+pub(crate) fn responses_input_to_chat(model: &str, body: &Value) -> ChatFormat {
     let mut messages = Vec::new();
 
     if let Some(instructions) = body.get("instructions").and_then(|v| v.as_str()) {
@@ -1204,18 +1214,22 @@ pub(crate) fn responses_item_role(item: &Value) -> Role {
 /// kind). Reading a key absent on other item types is a harmless no-op.
 /// <https://platform.openai.com/docs/api-reference/responses/create>
 pub(crate) fn responses_item_text(item: &Value) -> String {
+    let arguments = item
+        .get("arguments")
+        .and_then(Value::as_str)
+        .map(|args| aisix_gateway::tool_calls::arguments_scan_text(args).into_owned());
     [
         item.get("content"),
         item.get("output"),
         item.get("reason"),
         item.get("summary"),
         item.get("name"),
-        item.get("arguments"),
-        item.get("input"),
     ]
     .into_iter()
     .flatten()
     .map(responses_value_text)
+    .chain(arguments)
+    .chain(item.get("input").map(responses_value_text))
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join("\n")
@@ -1584,26 +1598,41 @@ async fn responses_to_target(
             let mut responses_held_content = crate::held_content::ResponsesHeldContent::default();
             let mut counted_upto = 0usize;
             let mut exceeded = false;
+            let mut finish = AnswerFinish::single(requested_model);
             loop {
                 // #554: bound each read so a stalled upstream fails over —
                 // the buffer path hasn't sent anything to the client yet, so
                 // a read timeout is a retryable failure, not a truncation.
-                let next = match read_to {
-                    Some(d) => tokio::time::timeout(d, stream.next())
-                        .await
-                        .map_err(|_| {
-                            crate::cooldown::note_failure(
-                                &state.runtime_status,
-                                model_id,
-                                model.cooldown.as_ref(),
-                                aisix_gateway::BridgeError::Timeout {
-                                    elapsed_ms: d.as_millis() as u64,
-                                    cause: String::new(),
-                                },
-                            )
-                        })
-                        .map_err(ProxyError::Bridge)?,
-                    None => stream.next().await,
+                let read = match read_to {
+                    Some(d) => tokio::time::timeout(d, stream.next()).await.map_err(|_| {
+                        aisix_gateway::BridgeError::Timeout {
+                            elapsed_ms: d.as_millis() as u64,
+                            cause: String::new(),
+                        }
+                    }),
+                    None => Ok(stream.next().await),
+                };
+                let next = read.and_then(|chunk| {
+                    chunk
+                        .transpose()
+                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                });
+                let next = match next {
+                    Ok(next) => next,
+                    // The held answer is whole: it is released like any
+                    // other, not retried.
+                    Err(err) if finish.completes_despite(&err) => {
+                        buf.truncate(counted_upto);
+                        break;
+                    }
+                    Err(err) => {
+                        return Err(ProxyError::Bridge(crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            model_id,
+                            model.cooldown.as_ref(),
+                            err,
+                        )));
+                    }
                 };
                 let Some(chunk) = next else {
                     // #554: an upstream that returns 200 then closes with zero
@@ -1623,16 +1652,6 @@ async fn responses_to_target(
                     break;
                 };
                 saw_chunk = true;
-                let chunk = chunk
-                    .map_err(|e| {
-                        crate::cooldown::note_failure(
-                            &state.runtime_status,
-                            model_id,
-                            model.cooldown.as_ref(),
-                            aisix_gateway::upstream_body_read_error(&e),
-                        )
-                    })
-                    .map_err(ProxyError::Bridge)?;
                 buf.extend_from_slice(&chunk);
                 buf_held.set(buf.len());
                 if upstream_ttft_ms == 0 && has_complete_responses_sse_event(&buf) {
@@ -1647,11 +1666,24 @@ async fn responses_to_target(
                     ),
                     chunk.len(),
                 );
-                counted_upto = end;
+                let arrived_from = std::mem::replace(&mut counted_upto, end);
                 if held_content.exceeds(max_buffer_bytes) {
                     exceeded = true;
                     break;
                 }
+                if let Some(at) = late_failure_frame(&buf[arrived_from..end], &mut finish) {
+                    counted_upto = arrived_from + at;
+                    buf.truncate(counted_upto);
+                    break;
+                }
+            }
+            // Nor need a late failure's own frame be terminated.
+            if !exceeded
+                && crate::redact::frame_payload(&buf[counted_upto..])
+                    .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok())
+                    .is_some_and(|event| is_late_failure(&event, &mut finish))
+            {
+                buf.truncate(counted_upto);
             }
             // A final frame the upstream never terminated is held content too.
             if !exceeded && counted_upto < buf.len() {
@@ -2263,45 +2295,23 @@ async fn responses_to_target(
         // the client reads. A body with no `usage` object at all becomes a
         // wholly-estimated record instead of None.
         let usage = {
-            let mut u = extract_response_usage(&json_body).unwrap_or_default();
-            u.failure = failed_response_in_band_error(&json_body)
-                .as_ref()
-                .map(crate::attempt::StreamFailure::from_bridge);
-            // `extract_response_usage` returns None on a body with no `usage`
-            // object, and the estimation fallback below then works off a
-            // default — which would drop a perfectly good top-level `id`
-            // (AISIX-Cloud#1289).
-            if u.provider_request_id.is_empty() {
-                u.provider_request_id = crate::usage_attr::provider_response_id(&json_body);
-            }
-            if u.service_tier.is_none() {
-                u.service_tier = response_service_tier(&json_body);
-            }
-            if u.has_missing_count() {
-                let est = crate::token_estimate::Estimator::new(
-                    &upstream_model,
-                    crate::headroom::final_prompt(|| {
-                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
-                    }),
-                );
-                let filled = crate::token_estimate::fill_missing_recorded(
-                    est,
-                    u.usage_stats(),
-                    Some(responses_output_text(&json_body)),
-                    || {
-                        crate::token_estimate::RateCommit::new(
-                            &state.limiter,
-                            [reservation.as_ref(), member_reservation.as_ref()],
-                            responses_committed_tokens,
-                        )
-                    },
-                    Some(attempt_started),
-                )
-                .await;
-                if filled.estimated {
-                    u.apply_estimate(&filled);
-                    estimated_usage_into_response(&mut json_body, &filled);
-                }
+            let u = read_response_answer(
+                &json_body,
+                &upstream_model,
+                body_bytes.clone(),
+                || {
+                    crate::token_estimate::RateCommit::new(
+                        &state.limiter,
+                        [reservation.as_ref(), member_reservation.as_ref()],
+                        responses_committed_tokens,
+                    )
+                },
+                Some(attempt_started),
+                /* estimate */ true,
+            )
+            .await;
+            if u.usage_estimated {
+                estimated_usage_into_response(&mut json_body, &u.filled());
             }
             Some(u)
         };
@@ -2321,7 +2331,8 @@ async fn responses_to_target(
         let mut output_seg_counts = crate::redact::RedactionCounts::new();
         let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
         if aisix_guardrails::Guardrail::runs_on_output(chain) {
-            let synth = synth_chat_response(&upstream_model, responses_output_text(&json_body));
+            let synth =
+                synth_chat_response(&upstream_model, responses_output_scan_text(&json_body));
             let (verdict, hits) =
                 aisix_guardrails::Guardrail::check_output_non_segment_observed(chain, &synth).await;
             output_monitor_hits.extend(hits);
@@ -2434,6 +2445,29 @@ async fn responses_to_target(
     }
 }
 
+/// The chat request a Responses body becomes for `model`, a target without a
+/// native Responses API. `/v1/responses` sends it and
+/// `/v1/responses/input_tokens` counts it.
+pub(crate) fn inbound_chat(
+    requested_model: &str,
+    body: &Value,
+    model: &aisix_core::Model,
+    provider_key_id: &str,
+    envelope_key: Option<&aisix_gateway::reasoning_envelope::EnvelopeKey>,
+) -> ChatFormat {
+    // A rewritten body is a whole-request copy, dropped with this frame.
+    let outbound_body = crate::effort_mapping::responses_request(body, model);
+    let mut chat = crate::responses_bridge::responses_request_to_chat(
+        requested_model,
+        outbound_body.as_ref(),
+        provider_key_id,
+        envelope_key,
+    );
+    chat.thoughts_requested =
+        aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
+    chat
+}
+
 /// Dispatch one non-OpenAI target by bridging the Responses-API request
 /// through the gateway's canonical [`ChatFormat`] and the provider
 /// [`Bridge`](aisix_gateway::Bridge), then re-encoding the response back
@@ -2507,18 +2541,13 @@ async fn responses_cross_provider_to_target(
     // Faithful Responses → ChatFormat transform; `chat.model` stays the
     // operator-facing name so the bridge re-resolves the upstream id via
     // `ctx.model.upstream_model()` exactly like chat.rs.
-    let outbound_body = crate::effort_mapping::responses_request(body, model);
-    let mut chat = crate::responses_bridge::responses_request_to_chat(
+    let chat = inbound_chat(
         requested_model,
-        outbound_body.as_ref(),
+        body,
+        model,
         &provider_key_id,
         envelope_key.as_ref(),
     );
-    chat.thoughts_requested =
-        aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
-    // A rewritten body is a whole-request copy; the translation above is
-    // all this attempt needs from it.
-    drop(outbound_body);
     // `custom` tools and namespace sub-tools travel upstream as plain
     // function tools, so only the request's own tool list can tell the
     // reply translators which item each of the model's calls goes back as;
@@ -2958,6 +2987,9 @@ async fn responses_cross_provider_to_target(
     let mut output_seg_counts = crate::redact::RedactionCounts::new();
     let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     if aisix_guardrails::Guardrail::runs_on_output(chain.as_ref()) {
+        if let Some(calls) = resp.message.extra.get_mut("tool_calls") {
+            reply.mark_custom_calls(calls);
+        }
         let (verdict, hits) =
             aisix_guardrails::Guardrail::check_output_non_segment_observed(chain.as_ref(), &resp)
                 .await;
@@ -3081,7 +3113,7 @@ async fn responses_cross_provider_to_target(
 /// The request a bridged attempt captures for content export: the client's
 /// body without the carried-state envelopes it replays, which are opaque
 /// state rather than prompt.
-fn captured_request(body: &Value) -> String {
+pub(crate) fn captured_request(body: &Value) -> String {
     let stripped = crate::responses_affinity::strip_state_envelopes(body);
     serde_json::to_string(stripped.as_ref().unwrap_or(body)).unwrap_or_default()
 }
@@ -3210,7 +3242,7 @@ fn response_service_tier(response: &Value) -> Option<String> {
 /// not it carries usage. Only a terminal snapshot is read: the earlier ones
 /// (`response.created`, `response.in_progress`) can still name the tier the
 /// request asked for, such as `auto`.
-pub(crate) fn terminal_response_service_tier(event: &Value) -> Option<String> {
+fn terminal_response_service_tier(event: &Value) -> Option<String> {
     matches!(
         event.get("type").and_then(Value::as_str),
         Some("response.completed" | "response.incomplete" | "response.failed")
@@ -3234,7 +3266,7 @@ fn parse_responses_terminal_usage(json: &Value) -> Option<ResponseUsage> {
         .flatten()
 }
 
-fn is_terminal_response_event(json: &Value) -> bool {
+pub(crate) fn is_terminal_response_event(json: &Value) -> bool {
     matches!(
         json.get("type").and_then(|t| t.as_str()),
         Some("response.completed" | "response.incomplete" | "response.failed")
@@ -3251,6 +3283,16 @@ impl ResponseUsage {
                 .usage_reported
                 .completion_tokens(self.completion_tokens)
                 .is_none()
+    }
+
+    /// The estimate applied, as [`Self::apply_estimate`] took it.
+    fn filled(&self) -> crate::token_estimate::Filled {
+        crate::token_estimate::Filled {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            estimated: self.usage_estimated,
+            counts: self.estimated_counts,
+        }
     }
 
     fn apply_estimate(&mut self, filled: &crate::token_estimate::Filled) {
@@ -3301,25 +3343,166 @@ fn response_usage_charge(usage: &ResponseUsage) -> aisix_ratelimit::TokenCharge 
     )
 }
 
-/// This endpoint's reading of a buffered Responses body's usage
-/// ([`extract_response_usage`]), shared with passthrough routes relaying the
-/// same envelope.
-pub(crate) fn response_usage_stats(body: &Value) -> Option<aisix_gateway::UsageStats> {
-    response_usage_with_partial_counts(body).filter(|u| u.reported.prompt)
+/// A buffered Response object's usage record. A count its `usage` leaves out
+/// is estimated from `request`, the body the upstream was sent.
+async fn read_response_answer(
+    answer: &Value,
+    upstream_model: &str,
+    request: bytes::Bytes,
+    rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
+    attempt_started: Option<Instant>,
+    estimate: bool,
+) -> ResponseUsage {
+    let mut u = extract_response_usage(answer).unwrap_or_default();
+    u.failure = failed_response_in_band_error(answer)
+        .as_ref()
+        .map(crate::attempt::StreamFailure::from_bridge);
+    // `extract_response_usage` returns None on a body with no `usage`
+    // object, which would drop a perfectly good top-level `id`
+    // (AISIX-Cloud#1289).
+    if u.provider_request_id.is_empty() {
+        u.provider_request_id = crate::usage_attr::provider_response_id(answer);
+    }
+    if u.service_tier.is_none() {
+        u.service_tier = response_service_tier(answer);
+    }
+    if estimate && u.has_missing_count() {
+        let est = crate::token_estimate::Estimator::new(
+            upstream_model,
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::ResponsesWire(request)
+            }),
+        );
+        let filled = crate::token_estimate::fill_missing_recorded(
+            est,
+            u.usage_stats(),
+            Some(responses_output_text(answer)),
+            rate,
+            attempt_started,
+        )
+        .await;
+        if filled.estimated {
+            u.apply_estimate(&filled);
+        }
+    }
+    u
+}
+
+impl ResponseUsage {
+    fn into_record(self, finish: Option<&'static str>) -> crate::token_estimate::AnswerRecord {
+        let usage = self.usage_stats();
+        crate::token_estimate::AnswerRecord {
+            charged_tokens: responses_committed_tokens(&usage),
+            usage,
+            usage_estimated: self.usage_estimated,
+            estimated_counts: self.estimated_counts,
+            provider_request_id: self.provider_request_id,
+            finish_reason: finish.unwrap_or_default().to_owned(),
+            service_tier: self.service_tier,
+            ..Default::default()
+        }
+    }
+}
+
+/// This endpoint's record of a buffered answer a passthrough route relays.
+/// `call` is `None` where a missing count must stay missing.
+pub(crate) async fn read_relayed_answer(
+    answer: &Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
+    read_response_answer(
+        answer,
+        call.map_or("", |call| call.model),
+        call.map(|call| call.request.clone()).unwrap_or_default(),
+        || call.and_then(|call| call.rate(responses_committed_tokens)),
+        call.map(|call| call.attempt_started),
+        call.is_some(),
+    )
+    .await
+    .into_record(aisix_obs::responses_finish_reason(answer))
+}
+
+/// This endpoint's reading of a stream a passthrough route relays.
+pub(crate) struct ResponsesStreamReader {
+    usage: Option<ResponseUsage>,
+    capture: SseTextCapture,
+    finish: Option<&'static str>,
+    estimate: crate::token_estimate::StreamEstimate,
+}
+
+impl ResponsesStreamReader {
+    pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
+        let prompt = crate::token_estimate::PromptInput::ResponsesWire(request);
+        Self {
+            usage: None,
+            capture: SseTextCapture::new(crate::token_estimate::OUTPUT_ACCUMULATION_CAP),
+            finish: None,
+            estimate: crate::token_estimate::StreamEstimate::new(Some(
+                crate::token_estimate::Estimator::new(model, prompt),
+            )),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for ResponsesStreamReader {
+    fn observe(&mut self, event: &Value) -> bool {
+        fold_responses_event(&mut self.usage, event);
+        self.capture.observe(event);
+        if is_terminal_response_event(event) {
+            self.finish = event
+                .get("response")
+                .and_then(aisix_obs::responses_finish_reason);
+        }
+        event
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.starts_with("response."))
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.as_ref().is_some_and(|u| {
+            let reported = u.usage_reported;
+            reported.prompt_tokens(u.prompt_tokens).is_some()
+                || reported.completion_tokens(u.completion_tokens).is_some()
+        })
+    }
+
+    async fn count_ahead(&mut self, _delivered: bool) {
+        self.estimate
+            .count_ahead(responses_estimate_inputs(
+                self.usage.as_ref(),
+                self.capture.text(),
+                self.capture.revision,
+            ))
+            .await;
+    }
+
+    fn settle(
+        mut self: Box<Self>,
+        _delivered: bool,
+        estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        if !estimate {
+            self.estimate.disable();
+        }
+        let mut usage = self.usage.unwrap_or_default();
+        let filled = self.estimate.fill(responses_estimate_inputs(
+            Some(&usage),
+            self.capture.text(),
+            self.capture.revision,
+        ));
+        if let Some(filled) = filled.filter(|filled| filled.estimated) {
+            usage.apply_estimate(&filled);
+        }
+        usage.into_record(self.finish)
+    }
 }
 
 pub(crate) fn response_usage_with_partial_counts(
     body: &Value,
 ) -> Option<aisix_gateway::UsageStats> {
     extract_response_usage(body).map(|u| u.usage_stats())
-}
-
-/// This endpoint's reading of one streamed Responses event's usage
-/// ([`parse_responses_terminal_usage`]): only a terminal event reports it.
-pub(crate) fn responses_terminal_usage_stats(event: &Value) -> Option<aisix_gateway::UsageStats> {
-    parse_responses_terminal_usage(event)
-        .filter(|u| u.usage_reported.prompt)
-        .map(|u| u.usage_stats())
 }
 
 /// Whether the buffered prefix contains at least one complete, parseable
@@ -3407,6 +3590,61 @@ fn responses_sse_provider_request_id(bytes: &[u8]) -> String {
     String::new()
 }
 
+/// Fold one event of a Responses stream into its usage record.
+fn fold_responses_event(acc: &mut Option<ResponseUsage>, json: &Value) {
+    // `resp_…` off any frame that carries the response object —
+    // `response.created` is the first, so a stream that dies
+    // before its terminal frame still records which upstream call
+    // it was (AISIX-Cloud#1289).
+    if let Some(id) = json
+        .get("response")
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        acc.get_or_insert_with(Default::default).provider_request_id =
+            crate::usage_attr::sanitize_provider_response_id(id);
+    }
+    if let Some(u) = parse_responses_terminal_usage(json) {
+        // The terminal frame replaces the token counters; carry
+        // the latency figures and the id observed before it
+        // across — an upstream that stamps the id only on
+        // `response.created` would otherwise lose it here.
+        let (ttft, down, prev_id, prev_failure) = acc
+            .as_ref()
+            .map(|a| {
+                (
+                    a.upstream_ttft_ms,
+                    a.downstream_latency_ms,
+                    a.provider_request_id.clone(),
+                    a.failure.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let provider_request_id = if u.provider_request_id.is_empty() {
+            prev_id
+        } else {
+            u.provider_request_id.clone()
+        };
+        *acc = Some(ResponseUsage {
+            upstream_ttft_ms: ttft,
+            downstream_latency_ms: down,
+            provider_request_id,
+            failure: prev_failure,
+            ..u
+        });
+    }
+    if let Some(tier) = terminal_response_service_tier(json) {
+        acc.get_or_insert_with(Default::default).service_tier = Some(tier);
+    }
+    if let Some(err) = responses_in_band_error(json) {
+        crate::attempt::StreamFailure::record(
+            &mut acc.get_or_insert_with(Default::default).failure,
+            &err,
+        );
+    }
+}
+
 /// Drain every complete SSE frame from `buf`, updating `acc` with the latest
 /// terminal-event usage (#808) and feeding each parsed event to the optional
 /// content capture (AISIX-Cloud#947). A frame ends at the first blank line;
@@ -3433,16 +3671,23 @@ fn drain_responses_sse_frames(
     client_facing_model: &str,
     mark: &crate::responses_affinity::ResponseMark,
     out: &mut Vec<u8>,
-) -> bool {
+    finish: &mut AnswerFinish,
+) -> DrainedFrames {
     let mut terminal = false;
-    while let Some(end) = aisix_gateway::sse::find_frame_end(buf) {
-        let frame: Vec<u8> = buf.drain(..end).collect();
+    // Frames are read in place and their bytes dropped from `buf` once, at
+    // the end: a chunk of many frames would otherwise shift its remainder
+    // down once per frame.
+    let mut taken = 0;
+    while let Some(end) = aisix_gateway::sse::find_frame_end(&buf[taken..]) {
+        let frame = buf[taken..taken + end].to_vec();
+        taken += end;
         let restamped = crate::model_echo::restamp_sse_frame(
             &frame,
             client_facing_model,
             crate::model_echo::responses_snapshot_model,
         );
         let forwarded = restamped.as_deref().unwrap_or(&frame);
+        let forwarded_from = out.len();
         match mark.apply_to_sse_frame(forwarded) {
             Some(tagged) => out.extend_from_slice(&tagged),
             None => out.extend_from_slice(forwarded),
@@ -3460,6 +3705,14 @@ fn drain_responses_sse_frames(
                 continue;
             }
             if let Ok(json) = serde_json::from_str::<Value>(data) {
+                if is_late_failure(&json, finish) {
+                    out.truncate(forwarded_from);
+                    buf.clear();
+                    return DrainedFrames {
+                        terminal,
+                        late_failure: true,
+                    };
+                }
                 terminal |= is_terminal_response_event(&json);
                 // First parsed frame of ANY type (`response.created`
                 // included) → upstream TTFT. The industry convention
@@ -3473,64 +3726,52 @@ fn drain_responses_sse_frames(
                         crate::attempt::measured_ms(attempt_started.elapsed());
                     crate::attribution::note_upstream_first_frame();
                 }
-                // `resp_…` off any frame that carries the response object —
-                // `response.created` is the first, so a stream that dies
-                // before its terminal frame still records which upstream call
-                // it was (AISIX-Cloud#1289).
-                if let Some(id) = json
-                    .get("response")
-                    .and_then(|r| r.get("id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    acc.get_or_insert_with(Default::default).provider_request_id =
-                        crate::usage_attr::sanitize_provider_response_id(id);
-                }
-                if let Some(u) = parse_responses_terminal_usage(&json) {
-                    // The terminal frame replaces the token counters; carry
-                    // the latency figures and the id observed before it
-                    // across — an upstream that stamps the id only on
-                    // `response.created` would otherwise lose it here.
-                    let (ttft, down, prev_id, prev_failure) = acc
-                        .as_ref()
-                        .map(|a| {
-                            (
-                                a.upstream_ttft_ms,
-                                a.downstream_latency_ms,
-                                a.provider_request_id.clone(),
-                                a.failure.clone(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    let provider_request_id = if u.provider_request_id.is_empty() {
-                        prev_id
-                    } else {
-                        u.provider_request_id.clone()
-                    };
-                    *acc = Some(ResponseUsage {
-                        upstream_ttft_ms: ttft,
-                        downstream_latency_ms: down,
-                        provider_request_id,
-                        failure: prev_failure,
-                        ..u
-                    });
-                }
-                if let Some(tier) = terminal_response_service_tier(&json) {
-                    acc.get_or_insert_with(Default::default).service_tier = Some(tier);
-                }
-                if let Some(err) = responses_in_band_error(&json) {
-                    crate::attempt::StreamFailure::record(
-                        &mut acc.get_or_insert_with(Default::default).failure,
-                        &err,
-                    );
-                }
+                fold_responses_event(acc, &json);
                 if let Some(c) = capture.as_deref_mut() {
                     c.observe(&json);
                 }
             }
         }
     }
-    terminal
+    buf.drain(..taken);
+    DrainedFrames {
+        terminal,
+        late_failure: false,
+    }
+}
+
+/// What [`drain_responses_sse_frames`] met beside the frames it forwarded.
+struct DrainedFrames {
+    terminal: bool,
+    /// An error event after the finished answer: it and whatever follows it
+    /// are not forwarded.
+    late_failure: bool,
+}
+
+/// Note in `finish` the event that ends a finished answer, and tell whether
+/// `event` is a failure reported after one.
+fn is_late_failure(event: &Value, finish: &mut AnswerFinish) -> bool {
+    if matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("response.completed" | "response.incomplete")
+    ) {
+        finish.finished_with(0, "stop");
+    }
+    responses_in_band_error(event).is_some_and(|err| finish.completes_despite(&err))
+}
+
+/// Where in `frames`, whole SSE frames, a late failure's own frame begins.
+fn late_failure_frame(frames: &[u8], finish: &mut AnswerFinish) -> Option<usize> {
+    let mut at = 0;
+    while let Some(len) = aisix_gateway::sse::find_frame_end(&frames[at..]) {
+        let event = crate::redact::frame_payload(&frames[at..at + len])
+            .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok());
+        if event.is_some_and(|event| is_late_failure(&event, finish)) {
+            return Some(at);
+        }
+        at += len;
+    }
+    None
 }
 
 /// The upstream failure a Responses-API stream event reports, if it is one:
@@ -3590,67 +3831,84 @@ pub(crate) fn responses_body_in_band_error(body: &Value) -> Option<aisix_gateway
 /// concatenated `*.delta` text is the fallback for streams that abort before
 /// a terminal object. Delta accumulation is bounded to the capture cap so a
 /// long stream can't grow the buffer without limit.
-struct SseTextCapture {
+pub(crate) struct SseTextCapture {
     cap: usize,
-    deltas: String,
+    deltas: crate::sse_window::ScanText,
     terminal: Option<String>,
-    /// The terminal `response` object, kept while its text fits the cap:
-    /// the end-of-stream scan rebuilds from it the slots the buffered
-    /// branch's mask walker would rewrite (#1027).
-    terminal_response: Option<Value>,
-    /// A standalone visible event occurred before (or without) a terminal
-    /// snapshot. Its text must join the monitor scan even when the terminal
-    /// response is present, because an upstream can send a mismatching
-    /// authoritative aggregate after clean deltas.
-    saw_non_terminal_visible: bool,
+    /// `deltas` and `terminal` as a guardrail reads them, for
+    /// [`Self::scan_text`].
+    scan_deltas: crate::sse_window::ScanText,
+    terminal_scan: Option<String>,
+    /// What the events that are not deltas carry, each text once in its
+    /// role, for [`Self::offer`]; `None` when no monitor will read it.
+    event_segments: Option<EventSegments>,
     /// Bumped each time a terminal snapshot replaces the text [`Self::text`]
     /// returns, which can leave its length unchanged.
     revision: u32,
 }
 
 impl SseTextCapture {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             cap,
-            deltas: String::new(),
+            deltas: crate::sse_window::ScanText::default(),
             terminal: None,
-            terminal_response: None,
-            saw_non_terminal_visible: false,
+            scan_deltas: crate::sse_window::ScanText::default(),
+            terminal_scan: None,
+            event_segments: None,
             revision: 0,
         }
     }
 
-    /// The local-kind segments of the terminal response, when it was kept.
-    fn terminal_segments(&self) -> Option<Vec<aisix_guardrails::ScanSegment>> {
-        if self.saw_non_terminal_visible {
-            return None;
+    /// Keep what [`Self::offer`] reads.
+    fn keep_segments(mut self) -> Self {
+        self.event_segments = Some(EventSegments::default());
+        self
+    }
+
+    /// Offer what [`Self::scan_text`] reads, each text in the role
+    /// [`crate::redact::redact_responses_sse`] gives it.
+    fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
+        use aisix_guardrails::SegmentRole;
+        let Some(events) = &self.event_segments else {
+            return;
+        };
+        events.deltas.offer(chain);
+        for s in &events.rest {
+            match s.role {
+                SegmentRole::Rewritable if events.deltas.is_empty() => {
+                    let _ = chain.redact_output_text(&s.text);
+                }
+                SegmentRole::Rewritable | SegmentRole::Echo => {
+                    let _ = chain.redact_output_echo(&s.text);
+                }
+                role => chain.observe_unrewritable(&s.text, role, true),
+            }
         }
-        let mut resp = self.terminal_response.clone()?;
-        Some(crate::redact::collect_segments(|g| {
-            let _ = crate::redact::redact_responses_response(g, &mut resp);
-        }))
     }
 
     /// Feed one parsed SSE event's JSON.
-    fn observe(&mut self, json: &Value) {
+    pub(crate) fn observe(&mut self, json: &Value) {
+        if let Some(events) = &mut self.event_segments {
+            events.observe(json, self.cap);
+        }
         match json.get("type").and_then(|t| t.as_str()) {
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 if let Some(resp) = json.get("response") {
                     let full = responses_output_text(resp);
-                    self.terminal_response = (full.len() <= self.cap).then(|| resp.clone());
                     if !full.is_empty() {
                         self.terminal = Some(full);
+                        self.terminal_scan = Some(responses_output_scan_text(resp));
                         self.revision += 1;
                     }
                 }
             }
             _ => {
                 let text = responses_stream_event_text(json);
-                if !text.is_empty() {
-                    self.saw_non_terminal_visible = true;
-                    if self.deltas.len() < self.cap {
-                        self.deltas.push_str(&text);
-                    }
+                if !text.is_empty() && self.deltas.len() < self.cap {
+                    self.deltas
+                        .push(responses_delta_key(json).as_deref(), &text);
+                    push_responses_scan_text(&mut self.scan_deltas, json);
                 }
             }
         }
@@ -3659,19 +3917,21 @@ impl SseTextCapture {
     /// Append text a window still held when the stream stopped.
     fn push_held(&mut self, text: &str) {
         if self.deltas.len() < self.cap {
-            self.deltas.push_str(text);
+            self.deltas.push(None, text);
+            self.scan_deltas.push(None, text);
         }
     }
 
     /// The captured output text: terminal full output when seen, else the
     /// accumulated deltas. `CapturedContent::new` re-truncates to the cap.
-    fn into_text(self) -> String {
-        self.terminal.unwrap_or(self.deltas)
+    pub(crate) fn into_text(self) -> String {
+        self.terminal
+            .unwrap_or_else(|| self.deltas.plain().to_owned())
     }
 
     /// What [`Self::into_text`] will return, without consuming the capture.
     fn text(&self) -> &str {
-        self.terminal.as_deref().unwrap_or(&self.deltas)
+        self.terminal.as_deref().unwrap_or(self.deltas.plain())
     }
 
     /// All authoritative output carriers for the end-of-stream monitor.
@@ -3679,14 +3939,48 @@ impl SseTextCapture {
     /// visible standalone `.done`/item/part event even if the terminal
     /// snapshot later disagrees with it.
     fn scan_text(&self) -> String {
-        let mut text = self.deltas.clone();
-        if let Some(terminal) = &self.terminal {
+        let mut text = self.scan_deltas.text().into_owned();
+        if let Some(terminal) = &self.terminal_scan {
             if !text.is_empty() && !terminal.is_empty() {
                 text.push('\n');
             }
             text.push_str(terminal);
         }
         text
+    }
+}
+
+/// The texts of a Responses stream in the roles a segment guardrail reads
+/// them, kept for a stream whose frames outgrow the live copy.
+#[derive(Default)]
+struct EventSegments {
+    deltas: crate::sse_window::ScanText,
+    rest: Vec<aisix_guardrails::ScanSegment>,
+    /// What `rest` holds, to add each once.
+    known: std::collections::HashSet<aisix_guardrails::ScanSegment>,
+}
+
+impl EventSegments {
+    fn observe(&mut self, json: &Value, cap: usize) {
+        if json.get("delta").is_some() {
+            if self.deltas.len() < cap {
+                push_responses_scan_text(&mut self.deltas, json);
+            }
+            return;
+        }
+        let mut event = json.clone();
+        for s in crate::redact::collect_segments(|g| {
+            crate::redact::redact_responses_aggregate(
+                g,
+                crate::redact::Direction::Output,
+                &mut event,
+                &mut crate::redact::RedactionCounts::new(),
+            )
+        }) {
+            if self.known.insert(s.clone()) {
+                self.rest.push(s);
+            }
+        }
     }
 }
 
@@ -3816,8 +4110,27 @@ fn sse_has_terminal_event(raw: &[u8]) -> bool {
 /// arguments (and a custom tool's input) are scanned whole with every
 /// window.
 fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
-    use crate::sse_window::FrameClass;
+    use crate::json_splice::PathSeg::{Index, Key};
+    use crate::sse_window::{FrameClass, ToolPiece};
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    // The tool call a piece belongs to: its arguments join across deltas,
+    // apart from its name and from every other call.
+    let call_key = || {
+        v.get("item_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                v.get("item")
+                    .and_then(|i| i.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                v.get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i.to_string())
+            })
+    };
     let delta = || {
         v.get("delta")
             .and_then(Value::as_str)
@@ -3828,9 +4141,18 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         .get("item")
         .and_then(|i| i.get("type"))
         .and_then(Value::as_str);
+    // Counted from its deltas, as text is: the `.done`, part and item
+    // events repeat what the deltas carried.
+    let reasoning = || {
+        FrameClass::Reasoning(if ty.ends_with(".delta") {
+            delta().len()
+        } else {
+            0
+        })
+    };
     match ty {
-        "response.output_text.delta" | "response.refusal.delta" => FrameClass::Text {
-            key: format!(
+        "response.output_text.delta" | "response.refusal.delta" => FrameClass::text(
+            format!(
                 "{ty}/{}/{}",
                 v.get("item_id")
                     .and_then(Value::as_str)
@@ -3842,23 +4164,130 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                         .to_string()),
                 v.get("content_index").and_then(Value::as_u64).unwrap_or(0)
             ),
-            text: delta(),
-            path: &["delta"],
-        },
-        t if t.starts_with("response.reasoning") => FrameClass::Reasoning,
+            delta(),
+            &["delta"],
+        ),
+        t if t.starts_with("response.reasoning") => reasoning(),
         "response.output_item.added" | "response.output_item.done"
             if item_type == Some("reasoning") =>
         {
-            FrameClass::Reasoning
+            reasoning()
         }
-        "response.function_call_arguments.delta"
-        | "response.mcp_call_arguments.delta"
-        | "response.custom_tool_call_input.delta" => FrameClass::Tool(delta()),
+        "response.function_call_arguments.delta" | "response.mcp_call_arguments.delta" => {
+            FrameClass::Tool(vec![ToolPiece::arguments(call_key(), delta())])
+        }
+        // A custom tool's input is free-form text, not a JSON document.
+        "response.custom_tool_call_input.delta" => {
+            FrameClass::Tool(vec![ToolPiece::of(call_key(), delta())])
+        }
+        "response.output_text.done" | "response.refusal.done" => {
+            let field = if ty == "response.output_text.done" {
+                "text"
+            } else {
+                "refusal"
+            };
+            let text = v.get(field).and_then(Value::as_str).unwrap_or("");
+            FrameClass::summaries(vec![(
+                aggregate_key(v.get("item_id"), v),
+                text.to_owned(),
+                vec![Key(field.to_owned())],
+            )])
+        }
+        "response.content_part.added" | "response.content_part.done" => {
+            let mut slots = Vec::new();
+            part_texts(
+                v,
+                v.get("item_id"),
+                v.get("part"),
+                &[Key("part".into())],
+                &mut slots,
+            );
+            FrameClass::summaries(slots)
+        }
+        "response.output_item.added" | "response.output_item.done"
+            if item_type == Some("message") =>
+        {
+            let mut slots = Vec::new();
+            message_texts(v.get("item"), &[Key("item".into())], &mut slots);
+            FrameClass::summaries(slots)
+        }
         "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
-            Some(Value::String(name)) => FrameClass::Tool(name.clone()),
+            Some(Value::String(name)) => FrameClass::Tool(vec![ToolPiece::name(
+                call_key().map(|i| format!("{i}/name")),
+                name.clone(),
+            )]),
             _ => FrameClass::Other,
         },
-        _ => FrameClass::Other,
+        _ => match v
+            .get("response")
+            .and_then(|r| r.get("output"))
+            .and_then(Value::as_array)
+        {
+            // `response.created` / `.in_progress` / `.completed` /
+            // `.incomplete` / `.failed` repeat the output so far.
+            Some(output) => {
+                let mut slots = Vec::new();
+                for (j, item) in output.iter().enumerate() {
+                    if item.get("type").and_then(Value::as_str) == Some("message") {
+                        let at = [Key("response".into()), Key("output".into()), Index(j)];
+                        message_texts(Some(item), &at, &mut slots);
+                    }
+                }
+                FrameClass::summaries(slots)
+            }
+            None => FrameClass::Other,
+        },
+    }
+}
+
+/// The channel an aggregate's text is scanned on when it repeats no text
+/// the stream carried: one per message part, apart from its deltas'.
+fn aggregate_key(item_id: Option<&Value>, at: &Value) -> String {
+    format!(
+        "aggregate/{}/{}",
+        item_id.and_then(Value::as_str).unwrap_or(""),
+        at.get("content_index").and_then(Value::as_u64).unwrap_or(0)
+    )
+}
+
+type AggregateSlot = (String, String, Vec<crate::json_splice::PathSeg>);
+
+/// The texts of a message item's content parts, at `at`.
+fn message_texts(
+    item: Option<&Value>,
+    at: &[crate::json_splice::PathSeg],
+    out: &mut Vec<AggregateSlot>,
+) {
+    use crate::json_splice::PathSeg::{Index, Key};
+    let Some(item) = item else { return };
+    let parts = item.get("content").and_then(Value::as_array);
+    for (i, part) in parts.into_iter().flatten().enumerate() {
+        let mut path = at.to_vec();
+        path.extend([Key("content".into()), Index(i)]);
+        let at_part = serde_json::json!({ "content_index": i });
+        part_texts(&at_part, item.get("id"), Some(part), &path, out);
+    }
+}
+
+/// The text of an `output_text` content part at `at`, or a `refusal`
+/// part's refusal. Reasoning parts are not output text.
+fn part_texts(
+    v: &Value,
+    item_id: Option<&Value>,
+    part: Option<&Value>,
+    at: &[crate::json_splice::PathSeg],
+    out: &mut Vec<AggregateSlot>,
+) {
+    let Some(part) = part else { return };
+    let field = match part.get("type").and_then(Value::as_str) {
+        Some("output_text") => "text",
+        Some("refusal") => "refusal",
+        _ => return,
+    };
+    if let Some(text) = part.get(field).and_then(Value::as_str) {
+        let mut path = at.to_vec();
+        path.push(crate::json_splice::PathSeg::Key(field.to_owned()));
+        out.push((aggregate_key(item_id, v), text.to_owned(), path));
     }
 }
 
@@ -3942,6 +4371,10 @@ impl VerbatimWindow {
         let mut hits = Vec::new();
         let mut bypass = String::new();
         let model = self.upstream_model.clone();
+        // The frames carry the id the caller gets; a scan names the upstream's.
+        if let Some(usage) = guard.parts().0 {
+            self.hold.note_upstream_id(&usage.provider_request_id);
+        }
         let (mut out, end) = self
             .hold
             .offer_all(
@@ -3991,8 +4424,7 @@ impl VerbatimWindow {
             }
             Some(crate::sse_window::FrameEnd::OverCap { rest, .. }) => {
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
-                let mut unscanned = self.hold.take_held();
-                unscanned.extend(rest);
+                let unscanned = self.hold.release_unscanned(&rest);
                 self.sent(guard, &unscanned);
                 out.extend(unscanned);
                 live = true;
@@ -4028,6 +4460,7 @@ impl VerbatimWindow {
         let rest = self.hold.scan_rest(&synth).await;
         let (mut held, _held_share) = self.hold.take_held_counted();
         let original = held.clone();
+        let whole = self.hold.channel_texts();
         if rest.is_some() || !held.is_empty() {
             let (verdict, hits) =
                 rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
@@ -4041,7 +4474,7 @@ impl VerbatimWindow {
                 verdict,
                 &mut seg_counts,
                 &mut seg_hits,
-                |g| match crate::redact::redact_responses_sse_after_deltas(g, &held) {
+                |g| match crate::redact::redact_responses_sse_after_deltas(g, &held, &whole) {
                     Some((rewritten, counts)) => {
                         held = rewritten;
                         counts
@@ -4076,8 +4509,15 @@ impl VerbatimWindow {
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) =
-                crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held)
+                crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held, &whole)
             {
+                held = rewritten;
+                crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
+            }
+            self.hold.carry_rewrites(&original, &held);
+            // An aggregate repeating no text the stream carried is text of
+            // its own, which the wire redactor above leaves to the relay.
+            if let Some((rewritten, counts)) = self.hold.redact_frames(&held, self.chain.as_ref()) {
                 held = rewritten;
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
             }
@@ -4225,15 +4665,29 @@ where
                     upstream_ttft_ms,
                     ..Default::default()
                 }),
-                capture_cap.map(SseTextCapture::new),
+                capture_cap.map(SseTextCapture::new).map(|c| {
+                    if eos_scan.is_some() {
+                        c.keep_segments()
+                    } else {
+                        c
+                    }
+                }),
             )),
             estimate: crate::token_estimate::StreamEstimate::new(estimator),
             outcome: StreamOutputOutcome::default(),
         };
         futures::pin_mut!(upstream);
         let mut buf: Vec<u8> = Vec::new();
+        // The window a fail-open cap released: it no longer holds or scans,
+        // only rewrites the frames that repeat a whole text.
+        let mut released: Option<VerbatimWindow> = None;
         let mut first_frame_seen = upstream_ttft_ms.is_some();
-        while let Some(item) = upstream.next().await {
+        let mut finish = AnswerFinish::single(&client_facing_model);
+        // The upstream failed after its finished answer: the response ends
+        // here.
+        let mut late_failure = false;
+        let mut live_copy: Option<Vec<u8>> = eos_scan.is_some().then(Vec::new);
+        while let Some(item) = if late_failure { None } else { upstream.next().await } {
             if let Ok(bytes) = &item {
                 // Accumulate, then drain every COMPLETE frame — restamped with
                 // the caller's model name — into `forward`. The client receives
@@ -4243,16 +4697,19 @@ where
                 let mut forward: Vec<u8> = Vec::new();
                 let (usage_acc, capture) = guard.parts();
                 // Under a window the capture reads what goes out.
-                let terminal = drain_responses_sse_frames(
+                let drained = drain_responses_sse_frames(
                     &mut buf,
                     usage_acc,
-                    capture.filter(|_| window.is_none()),
+                    capture.filter(|_| window.is_none() && released.is_none()),
                     attempt_started,
                     &mut first_frame_seen,
                     &client_facing_model,
                     &mark,
                     &mut forward,
+                    &mut finish,
                 );
+                let terminal = drained.terminal;
+                late_failure = drained.late_failure;
                 // Bound the frame buffer: the happy path drains complete frames
                 // above so `buf` only holds a partial trailing frame. A
                 // non-conformant upstream streaming bytes without a blank-line
@@ -4301,7 +4758,7 @@ where
                 if let Some(win) = window.as_mut() {
                     let (out, refusal, live) = win.offer(&mut guard, &forward).await;
                     if live {
-                        window = None;
+                        released = window.take();
                     }
                     if !out.is_empty() {
                         let mut out = out;
@@ -4338,6 +4795,12 @@ where
                     acc.downstream_latency_ms =
                         crate::attempt::measured_ms(started.elapsed());
                 }
+                // Past a fail-open cap, a frame repeating a whole text reads
+                // as the client received it, masks decided before included.
+                if let Some(win) = released.as_mut() {
+                    forward = win.hold.release_unscanned(&forward);
+                    win.sent(&mut guard, &forward);
+                }
                 // The terminal event reports the usage the record gets,
                 // estimate included, so it is counted before it is released.
                 if terminal {
@@ -4345,15 +4808,21 @@ where
                         forward = estimated_usage_into_sse(&forward, &filled);
                     }
                 }
+                crate::messages::keep_live_copy(&mut live_copy, &forward);
                 yield Ok(bytes::Bytes::from(forward));
                 continue;
             }
             // A mid-stream Err is forwarded as-is.
             if let Err(e) = &item {
+                let err = crate::dispatch::reqwest_error_to_bridge(e, attempt_started);
+                if finish.completes_despite(&err) {
+                    late_failure = true;
+                    break;
+                }
                 let (usage_acc, _) = guard.parts();
                 crate::attempt::StreamFailure::record(
                     &mut usage_acc.get_or_insert_with(Default::default).failure,
-                    &crate::dispatch::reqwest_error_to_bridge(e, attempt_started),
+                    &err,
                 );
             }
             if let Some(win) = window.as_mut() {
@@ -4364,11 +4833,20 @@ where
             yield item;
         }
         if let Some(e) = read_timeout.fired() {
-            let (usage_acc, _) = guard.parts();
-            crate::attempt::StreamFailure::record(
-                &mut usage_acc.get_or_insert_with(Default::default).failure,
-                &e,
-            );
+            if finish.completes_despite(&e) {
+                late_failure = true;
+            } else {
+                let (usage_acc, _) = guard.parts();
+                crate::attempt::StreamFailure::record(
+                    &mut usage_acc.get_or_insert_with(Default::default).failure,
+                    &e,
+                );
+            }
+        }
+        if late_failure {
+            // The terminal event already went by; a frame left unfinished
+            // after it is part of the failure.
+            buf.clear();
         }
         // A non-conformant upstream can end without terminating its last
         // frame. Those bytes were never forwarded (they are still the partial
@@ -4397,13 +4875,16 @@ where
                     &client_facing_model,
                     &mark,
                     &mut tail,
+                    &mut finish,
                 );
                 tail.append(&mut buf);
             }
             let (mut out, refusal, _) = win.offer(&mut guard, &tail).await;
             {
+                // Delivered unless something still has to go out.
                 let (usage_acc, _) = guard.parts();
-                usage_acc.get_or_insert_with(Default::default).reached_end = true;
+                usage_acc.get_or_insert_with(Default::default).reached_end =
+                    out.is_empty() && !win.hold.holds_frames();
             }
             let refusal = match refusal {
                 Some(r) => Some(r),
@@ -4421,6 +4902,8 @@ where
                         out = estimated_usage_into_sse(&out, &filled);
                     }
                 }
+                let (usage_acc, _) = guard.parts();
+                usage_acc.get_or_insert_with(Default::default).reached_end = refusal.is_none();
                 yield Ok(bytes::Bytes::from(out));
             }
             if let Some((guardrail_name, unavailable)) = refusal {
@@ -4450,21 +4933,34 @@ where
             buf.extend_from_slice(pad);
             let mut drained: Vec<u8> = Vec::new();
             let (usage_acc, capture) = guard.parts();
-            let terminal = drain_responses_sse_frames(
+            let DrainedFrames { terminal, .. } = drain_responses_sse_frames(
                 &mut buf,
                 usage_acc,
-                capture,
+                capture.filter(|_| released.is_none()),
                 attempt_started,
                 &mut first_frame_seen,
                 &client_facing_model,
                 &mark,
                 &mut drained,
+                &mut finish,
             );
             let mut tail = match drained.len().checked_sub(pad.len()) {
                 // Drop only the bytes this branch appended.
                 Some(n) if drained.ends_with(pad) => drained[..n].to_vec(),
                 _ => drained,
             };
+            if let Some(win) = released.as_mut() {
+                // Completed with its terminator to be read as a frame, then
+                // handed back as the upstream sent it.
+                let mut framed = tail.clone();
+                framed.extend_from_slice(pad);
+                let mut out = win.hold.release_unscanned(&framed);
+                if out.ends_with(pad) {
+                    out.truncate(out.len() - pad.len());
+                }
+                win.sent(&mut guard, &out);
+                tail = out;
+            }
             if terminal {
                 if let Some(filled) = guard.counted_ahead().await {
                     tail = estimated_usage_into_sse(&tail, &filled);
@@ -4476,6 +4972,9 @@ where
                 acc.downstream_latency_ms =
                     crate::attempt::measured_ms(started.elapsed());
             }
+            // The copy is walked frame by frame, so the final frame gets the
+            // terminator the upstream left off.
+            crate::messages::keep_live_copy(&mut live_copy, &[tail.as_slice(), b"\n\n"].concat());
             yield Ok(bytes::Bytes::from(tail));
         }
         // Upstream EOF — the response was delivered in full. Record that
@@ -4502,12 +5001,21 @@ where
                     .as_ref()
                     .map(|c| c.scan_text())
                     .unwrap_or_default();
-                let segments = capture.and_then(|c| c.terminal_segments());
+                // The slots the buffered branch's mask walker would rewrite,
+                // off the frames that went out; off the accumulated text once
+                // their copy outgrew its bound (#1027).
+                let segments = crate::redact::collect_segments(|g| {
+                    if let Some(frames) = &live_copy {
+                        let _ = crate::redact::redact_responses_sse(g, frames);
+                    } else if let Some(c) = &capture {
+                        c.offer(g);
+                    }
+                });
                 // A failed stream with no text is not a response to judge.
                 if text.is_empty() && failed {
                     Vec::new()
                 } else {
-                    scan.observe(&text, segments).await
+                    scan.observe(&text, Some(segments)).await
                 }
             }
             None => Vec::new(),
@@ -4537,12 +5045,22 @@ where
 /// explicit now.
 /// <https://platform.openai.com/docs/api-reference/responses/object>
 pub(crate) fn responses_output_text(resp: &Value) -> String {
+    responses_output_text_as(resp, false)
+}
+
+/// [`responses_output_text`] as a guardrail reads it: a tool call's
+/// `arguments` by `aisix_gateway::tool_calls::arguments_scan_text`.
+pub(crate) fn responses_output_scan_text(resp: &Value) -> String {
+    responses_output_text_as(resp, true)
+}
+
+fn responses_output_text_as(resp: &Value, scan: bool) -> String {
     let Some(items) = resp.get("output").and_then(|v| v.as_array()) else {
         return String::new();
     };
     items
         .iter()
-        .map(responses_output_item_text)
+        .map(|item| responses_output_item_text(item, scan))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -4551,19 +5069,29 @@ pub(crate) fn responses_output_text(resp: &Value) -> String {
 /// The client-visible text on one Responses output item. This is shared by
 /// terminal `response.*` snapshots and standalone `response.output_item.*`
 /// stream events so either wire form receives the same output protection.
-fn responses_output_item_text(item: &Value) -> String {
+/// `scan`: a call's `arguments` as a guardrail reads them.
+fn responses_output_item_text(item: &Value, scan: bool) -> String {
     if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
         return String::new();
     }
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
     if let Some(content) = item.get("content").and_then(|c| c.as_array()) {
-        parts.extend(content.iter().filter_map(responses_visible_part_text));
+        parts.extend(
+            content
+                .iter()
+                .filter_map(responses_visible_part_text)
+                .map(Into::into),
+        );
     }
     // Tool-call items carry caller-visible model output under top-level
     // `name`/`arguments` (function_call) or `name`/`input` (custom tool).
     for key in ["name", "arguments", "input"] {
         if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
-            parts.push(s);
+            parts.push(if scan && key == "arguments" {
+                aisix_gateway::tool_calls::arguments_scan_text(s)
+            } else {
+                s.into()
+            });
         }
     }
     parts
@@ -4588,10 +5116,27 @@ fn responses_visible_part_text(part: &Value) -> Option<&str> {
 /// after this frame, so it cannot rely on a later terminal snapshot for
 /// output enforcement.
 fn responses_stream_event_text(event: &Value) -> String {
+    responses_stream_event_text_as(event, false)
+}
+
+/// [`responses_stream_event_text`] as a guardrail reads it: a tool call's
+/// `arguments` by `aisix_gateway::tool_calls::arguments_scan_text`.
+fn responses_stream_event_scan_text(event: &Value) -> String {
+    responses_stream_event_text_as(event, true)
+}
+
+fn responses_stream_event_text_as(event: &Value, scan: bool) -> String {
     let fields = |fields: &[&str]| {
         fields
             .iter()
-            .filter_map(|field| event.get(*field).and_then(Value::as_str))
+            .filter_map(|field| {
+                let text = event.get(*field).and_then(Value::as_str)?;
+                Some(if scan && *field == "arguments" {
+                    aisix_gateway::tool_calls::arguments_scan_text(text)
+                } else {
+                    text.into()
+                })
+            })
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
@@ -4617,11 +5162,11 @@ fn responses_stream_event_text(event: &Value) -> String {
             .to_owned(),
         Some("response.output_item.added" | "response.output_item.done") => event
             .get("item")
-            .map(responses_output_item_text)
+            .map(|item| responses_output_item_text(item, scan))
             .unwrap_or_default(),
         Some("response.completed" | "response.incomplete" | "response.failed") => event
             .get("response")
-            .map(responses_output_text)
+            .map(|resp| responses_output_text_as(resp, scan))
             .unwrap_or_default(),
         _ => String::new(),
     }
@@ -4699,8 +5244,7 @@ fn responses_sse_output_text(bytes: &[u8]) -> String {
 /// terminal snapshot must still block rather than being hidden by terminal
 /// precedence.
 fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
-    let mut text = String::new();
-    let mut previous_was_delta = false;
+    let mut text = crate::sse_window::ScanText::default();
     for payload in crate::redact::sse_frame_payloads(bytes) {
         let data = payload.trim();
         if data.is_empty() || data == "[DONE]" {
@@ -4709,28 +5253,55 @@ fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
         let Ok(event) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        let kind = event.get("type").and_then(Value::as_str);
-        let is_delta = matches!(
-            kind,
-            Some(
-                "response.output_text.delta"
-                    | "response.refusal.delta"
-                    | "response.function_call_arguments.delta"
-                    | "response.mcp_call_arguments.delta"
-                    | "response.custom_tool_call_input.delta"
-            )
-        );
-        let event_text = responses_stream_event_text(&event);
-        if event_text.is_empty() {
-            continue;
-        }
-        if !(text.is_empty() || previous_was_delta && is_delta) {
-            text.push('\n');
-        }
-        text.push_str(&event_text);
-        previous_was_delta = is_delta;
+        push_responses_scan_text(&mut text, &event);
     }
-    text
+    text.text().into_owned()
+}
+
+/// Add what a guardrail reads of one Responses stream event to `text`: a
+/// call's argument deltas join per call and are read whole
+/// ([`ScanText::push_arguments`](crate::sse_window::ScanText::push_arguments)).
+fn push_responses_scan_text(text: &mut crate::sse_window::ScanText, event: &Value) {
+    let key = responses_delta_key(event);
+    if matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("response.function_call_arguments.delta" | "response.mcp_call_arguments.delta")
+    ) {
+        let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
+        text.push_arguments(key.as_deref(), delta);
+    } else {
+        text.push(key.as_deref(), &responses_stream_event_scan_text(event));
+    }
+}
+
+/// The text a Responses `*.delta` event is a piece of: its item's part.
+/// Deltas of one part join as sent; anything else is a text of its own
+/// (`None`).
+fn responses_delta_key(event: &Value) -> Option<String> {
+    let kind = event.get("type").and_then(Value::as_str)?;
+    if !matches!(
+        kind,
+        "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.function_call_arguments.delta"
+            | "response.mcp_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+    ) {
+        return None;
+    }
+    let item = match event.get("item_id").and_then(Value::as_str) {
+        Some(id) => id.to_owned(),
+        None => event
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .to_string(),
+    };
+    let part = event
+        .get("content_index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(format!("{kind}/{item}/{part}"))
 }
 
 /// Copy the upstream `content-type` onto the client response and stamp the
@@ -4885,6 +5456,7 @@ fn emit_usage_event(
         .completion_tokens
         .saturating_sub(event.completion_tokens);
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, terminal, audit);
     let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
     crate::usage_attr::emit_usage(
         state,
@@ -5044,6 +5616,7 @@ fn emit_zero_token_event(
         ..Default::default()
     };
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, terminal, audit);
     let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
     crate::usage_attr::emit_usage(
         state,
@@ -8249,7 +8822,56 @@ data: [DONE]\n\n";
             "type": "response.function_call_arguments.delta",
             "delta": "{\"city\":\"SF\"}"
         }));
-        assert_eq!(cap.into_text(), "hello {\"city\":\"SF\"}");
+        assert_eq!(cap.into_text(), "hello \n{\"city\":\"SF\"}");
+    }
+
+    /// A call's argument deltas are keyed by their item, so they join even
+    /// when an upstream leaves `output_index` out.
+    #[test]
+    fn frame_class_keys_a_calls_deltas_by_item() {
+        use crate::sse_window::{FrameClass, ToolPiece};
+        let delta = serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": "x"});
+        assert_eq!(
+            super::responses_frame_class(&delta),
+            FrameClass::Tool(vec![ToolPiece::arguments(
+                Some("fc_1".to_owned()),
+                "x".to_owned()
+            )])
+        );
+        let added = serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "fc_1", "type": "function_call", "name": "f"}});
+        assert_eq!(
+            super::responses_frame_class(&added),
+            FrameClass::Tool(vec![ToolPiece::name(
+                Some("fc_1/name".to_owned()),
+                "f".to_owned()
+            )])
+        );
+    }
+
+    /// Deltas of one part join as sent, so a value split across them is read
+    /// whole; a different part, call or event starts a new line, so two
+    /// texts never meet.
+    #[test]
+    fn stream_text_joins_a_parts_deltas_and_keeps_texts_apart() {
+        let events = [
+            serde_json::json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "say SPLIT"}),
+            serde_json::json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "VALUE do_foo"}),
+            serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": "bar_x"}),
+            serde_json::json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": "say SPLITVALUE do_foo"}),
+        ];
+        let mut cap = super::SseTextCapture::new(1024);
+        for e in &events {
+            cap.observe(e);
+        }
+        let sse: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        for text in [
+            cap.scan_text(),
+            super::responses_sse_guardrail_text(sse.as_bytes()),
+        ] {
+            assert!(text.contains("SPLITVALUE"), "{text:?}");
+            assert!(!text.contains("do_foobar_x"), "{text:?}");
+            assert!(!text.contains("bar_xsay"), "{text:?}");
+        }
     }
 
     /// AISIX-Cloud#947: delta accumulation is bounded to the capture cap so
@@ -8475,8 +9097,8 @@ data: [DONE]\n\n";
             .await
             .expect("usage event was never emitted")
             .expect("usage_sink sender dropped");
-        // Two spans: the delta frame and the terminal event's repeat.
-        assert_masked_by_eda(&event, 2);
+        // One value: the terminal event's repeat of it is not counted again.
+        assert_masked_by_eda(&event, 1);
     }
 
     /// The live `/v1/responses` relay reads each frame to find the terminal
@@ -8508,6 +9130,7 @@ data: [DONE]\n\n";
             "client-facing",
             &Default::default(),
             &mut out,
+            &mut super::AnswerFinish::single("client-facing"),
         );
         let usage = acc.expect("the terminal frame must be parsed");
         assert_eq!(usage.prompt_tokens, 4321);
@@ -8528,7 +9151,9 @@ data: [DONE]\n\n";
                 "client-facing",
                 &Default::default(),
                 &mut Vec::new(),
+                &mut super::AnswerFinish::single("client-facing"),
             )
+            .terminal
         };
         assert!(!drain(
             b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n"
@@ -8536,6 +9161,39 @@ data: [DONE]\n\n";
         assert!(drain(
             b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n"
         ));
+    }
+
+    /// Draining a chunk of many frames is linear in its bytes: shifting the
+    /// remainder of `buf` down once per frame would move ~n²/2 bytes here,
+    /// terabytes, where reading in place takes about a second unoptimised.
+    /// Every complete frame is forwarded and the unfinished one stays.
+    #[test]
+    fn draining_one_large_chunk_is_linear() {
+        let frame: &[u8] = b": keep-alive ping from the upstream\n\n";
+        let count = 1_000_000;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = frame.repeat(count);
+            buf.extend_from_slice(b"data: {\"type\"");
+            let mut out = Vec::new();
+            super::drain_responses_sse_frames(
+                &mut buf,
+                &mut None,
+                None,
+                std::time::Instant::now(),
+                &mut false,
+                "client-facing",
+                &Default::default(),
+                &mut out,
+                &mut super::AnswerFinish::single("client-facing"),
+            );
+            let _ = tx.send((buf, out));
+        });
+        let (buf, out) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("draining a large chunk did not finish in linear time");
+        assert_eq!(buf, b"data: {\"type\"");
+        assert_eq!(out, frame.repeat(count));
     }
 
     /// The same drain on a CRLF-framed stream with no `[DONE]` sentinel —
@@ -8559,6 +9217,7 @@ data: [DONE]\n\n";
             "client-facing",
             &Default::default(),
             &mut out,
+            &mut super::AnswerFinish::single("client-facing"),
         );
         let usage = acc.expect("a CRLF terminal frame must be parsed");
         assert_eq!(usage.prompt_tokens, 11);
@@ -8588,7 +9247,7 @@ data: [DONE]\n\n";
                 {"type": "function_call", "name": "lookup", "arguments": "{\"q\":\"argtext\"}"}
             ]
         });
-        let scanned = super::responses_output_text(&resp);
+        let scanned = super::responses_output_scan_text(&resp);
         assert!(!scanned.contains("REASONINGSECRET"), "got {scanned:?}");
         assert!(!scanned.contains("SUMMARYSECRET"), "got {scanned:?}");
         // The tool-call coverage the walk exists for is untouched.
@@ -8877,6 +9536,12 @@ data: [DONE]\n\n";
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("example.com"), "{body}");
         assert!(body.contains("response.completed"), "{body}");
+        // A tool call's empty arguments are never rewritten with the text.
+        let item_done = body
+            .split("\n\n")
+            .find(|f| f.contains("response.output_item.done") && f.contains("fc_1"))
+            .expect("the tool call's item.done went out");
+        assert!(item_done.contains(r#""arguments":"""#), "{item_done}");
         assert_eq!(
             event.redacted_entity_counts.get("email").copied(),
             Some(1),

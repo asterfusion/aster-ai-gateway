@@ -50,8 +50,6 @@ jobs:
         working-directory: tests/e2e
         run: pnpm exec tsc --noEmit
       - uses: ./.github/actions/setup-rust
-        with:
-          components: rustfmt clippy
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -276,8 +274,6 @@ jobs:
           nohup bash -c 'scripts/rust-unit-services.sh > /tmp/rust-unit-services.log 2>&1; echo $? > /tmp/rust-unit-services.rc' \
             > /dev/null 2>&1 &
       - uses: ./.github/actions/setup-rust
-        with:
-          components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -288,7 +284,8 @@ jobs:
           tool: cargo-llvm-cov
       - name: Wait for the test servers
         run: |
-          for _ in $(seq 180); do
+          # Longer than registry-retry.sh can take over the Redis image.
+          for _ in $(seq 900); do
             [ -s /tmp/rust-unit-services.rc ] && break
             sleep 1
           done
@@ -299,8 +296,11 @@ jobs:
             echo "::error::scripts/rust-unit-services.sh did not finish cleanly"
             exit 1
           fi
+      # The default build: every other feature is on by default or through
+      # the workspace's own dependencies. `--all-features` would also turn
+      # on `fips`, a different build with its own job (`fips` below).
       - name: unit tests with coverage
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov-unit.info
+        run: cargo llvm-cov --workspace --lcov --output-path lcov-unit.info
       - uses: actions/upload-artifact@v7
         with:
           name: coverage-unit
@@ -326,21 +326,27 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       # The e2e shards split the suite by the durations the latest main run
-      # recorded (e2e-gate saves them). Looked up once, here, so every shard
-      # of this run reads the same entry even if main saves a newer one
-      # meanwhile: shards planning from different timings would run some
-      # files twice and others never.
-      - name: find the e2e shard timings
+      # recorded (e2e-gate saves them). Restored once, here, and handed to
+      # the shards as an artifact: shards planning from different timings
+      # would run some files twice and others never, and the cache entry can
+      # be evicted before the shards start.
+      - name: restore the e2e shard timings
         id: e2e-timings
         uses: actions/cache/restore@v6
         with:
           path: tests/e2e/.shard-timings
           key: e2e-shard-timings-${{ github.run_id }}
           restore-keys: e2e-shard-timings-
-          lookup-only: true
-      - uses: ./.github/actions/setup-rust
+      - uses: actions/upload-artifact@v7
+        if: steps.e2e-timings.outputs.cache-matched-key != ''
         with:
-          components: llvm-tools-preview
+          name: e2e-shard-timings
+          path: tests/e2e/.shard-timings
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -354,6 +360,60 @@ jobs:
           # 72 MB binary × many runs will refill the quota quickly;
           # keep only as long as the downstream e2e job needs it.
           retention-days: 1
+
+  # The FIPS build (`--features fips`, which the `-fips` images ship): its own
+  # unit tests, and the acceptance spec run against that binary — FIPS mode
+  # on at startup, X25519MLKEM768 negotiated inbound, a TLSv1.3 +
+  # X25519MLKEM768 listener refusing classical-only clients.
+  fips:
+    name: FIPS build (unit + acceptance)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # What scripts/build-image-binary.sh builds the `-fips` images with: the
+      # AWS SDK's own crypto restricted to its AWS-LC FIPS backend.
+      RUSTFLAGS: "--cfg aws_sdk_fips_only"
+    services:
+      etcd:
+        image: ghcr.io/api7/etcd:v3.5.15
+        env:
+          ETCD_LISTEN_CLIENT_URLS: "http://0.0.0.0:2379"
+          ETCD_ADVERTISE_CLIENT_URLS: "http://0.0.0.0:2379"
+        ports: ["2379:2379"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-protoc
+      - uses: ./.github/actions/setup-fips-toolchain
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: fips
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build
+        run: cargo build --locked -p aisix-server --bin aisix --features fips
+      # The cases whose behaviour the build changes: sealed values that no
+      # longer open the earlier formats, and the groups the provider offers.
+      - name: unit tests
+        run: >-
+          cargo test --locked --features fips --lib
+          -p aisix-gateway -p aisix-proxy -p aisix-mcp -p aisix-provider-bedrock
+          -- job_ids reasoning_envelope user_oauth::session tls_policy upstream_tls
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 11
+      - name: e2e install
+        working-directory: tests/e2e
+        run: pnpm install --frozen-lockfile
+      - name: acceptance
+        working-directory: tests/e2e
+        env:
+          AISIX_BIN: ${{ github.workspace }}/target/debug/aisix
+          AISIX_E2E_FIPS: "1"
+        run: pnpm exec vitest run src/cases/tls-fips-e2e.test.ts
 
   e2e:
     name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}) + coverage
@@ -466,13 +526,12 @@ jobs:
         working-directory: tests/e2e
         run: pnpm install --frozen-lockfile
       # The type check runs once, in the lint job.
-      - name: restore the e2e shard timings
+      - name: download the e2e shard timings
         if: needs.build-bin.outputs.e2e-timings != ''
-        uses: actions/cache/restore@v6
+        uses: actions/download-artifact@v8
         with:
+          name: e2e-shard-timings
           path: tests/e2e/.shard-timings
-          key: ${{ needs.build-bin.outputs.e2e-timings }}
-          fail-on-cache-miss: true
       - name: run e2e
         working-directory: tests/e2e
         # Read by the harness, which writes it into every spawned
@@ -540,7 +599,7 @@ jobs:
     # other open PRs still report the old name and would all break the
     # moment the required contexts were renamed to the two leg names.
     name: e2e (vitest) + coverage
-    needs: [e2e, mcp-conformance]
+    needs: [e2e, mcp-conformance, pii-wasm]
     # A skipped required check counts as satisfied, so this must still run
     # when the matrix fails — otherwise the gate would vanish exactly when
     # it matters.
@@ -559,6 +618,13 @@ jobs:
         run: |
           if [ "${{ needs.mcp-conformance.result }}" != "success" ]; then
             echo "::error::mcp conformance result: ${{ needs.mcp-conformance.result }}"
+            exit 1
+          fi
+      - name: assert the PII WebAssembly module passed
+        # Folded in for the same reason as MCP conformance above.
+        run: |
+          if [ "${{ needs.pii-wasm.result }}" != "success" ]; then
+            echo "::error::pii wasm result: ${{ needs.pii-wasm.result }}"
             exit 1
           fi
       - uses: actions/checkout@v6
@@ -615,6 +681,43 @@ jobs:
       - name: run the applicable server scenarios
         run: bash scripts/mcp-conformance.sh
 
+  pii-wasm:
+    # The kind=pii detection engine built as the WebAssembly module the
+    # console's guardrail test runs (scripts/build-pii-wasm.sh): its gzipped
+    # size against the budget there, and every fixture the native engine
+    # writes answered identically by the module under node. Merge-blocking
+    # through the e2e-gate aggregate.
+    name: pii wasm (size + parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-protoc
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2.90.19
+        with:
+          # Must equal the wasm-bindgen version in Cargo.lock; the build
+          # script installs that version itself when it does not.
+          tool: wasm-bindgen@0.2.118
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: build the module and check its size
+        run: scripts/build-pii-wasm.sh --check-size
+      - name: native answers for the parity fixtures
+        run: |
+          AISIX_PII_PARITY_OUT="$PWD/target/pii-wasm-parity.jsonl" \
+            cargo test --locked -p aisix-guardrails --no-default-features --lib pii::tests::wasm_parity_fixtures
+      - name: the module answers the same
+        run: node crates/aisix-pii-wasm/tests/parity.mjs target/pii-wasm target/pii-wasm-parity.jsonl --bench
+
   coverage-gate:
     name: coverage >= 90%
     needs: [rust-unit, e2e]
@@ -652,3 +755,48 @@ jobs:
           name: coverage-combined
           path: cov/combined.info
           retention-days: 7
+
+  rust-cache-prune:
+    # A commit that changes a Cargo.toml or the lockfile saves a full new set
+    # of rust caches. Two sets do not fit in the repository's 10 GB, and
+    # GitHub then evicts by last use, whatever is still needed. The set this
+    # run restored or saved is the live one; older ones have no reader left.
+    name: prune superseded rust caches
+    needs: [lint, openapi-generate, rust-unit, build-bin, fips, pii-wasm]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: delete the caches this run did not use
+        shell: bash # with pipefail, so a failed listing fails the step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # An older commit's run, or a re-run of one, does not know the live set.
+          tip="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; its own run prunes"
+            exit 0
+          fi
+          export SINCE
+          SINCE="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+          # Keys end in -<environment hash>-<lockfile hash>. A job that saved a
+          # new cache may have started from the old one, so there only the new
+          # one counts as used. The newest of each job always stays: the image
+          # workflow may not have restored it yet.
+          gh api "repos/$REPO/actions/caches?ref=refs/heads/main&key=v0-rust-&per_page=100" --jq '
+              .actions_caches
+              | group_by(.key | split("-")[:-2])[]
+              | sort_by(.created_at)
+              | any(.[]; .created_at >= env.SINCE) as $saved
+              | .[:-1][]
+              | select((if $saved then .created_at else .last_accessed_at end) < env.SINCE)
+              | "\(.id) \(.key)"' |
+            while read -r id key; do
+              echo "deleting $key"
+              # GitHub may have evicted it meanwhile.
+              gh api -X DELETE "repos/$REPO/actions/caches/$id" || echo "::warning::could not delete $key"
+            done

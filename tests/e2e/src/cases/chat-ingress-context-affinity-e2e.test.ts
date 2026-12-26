@@ -112,6 +112,8 @@ describe("context affinity on every chat ingress", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((r) => upstream!.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
 
@@ -315,7 +317,7 @@ describe("context affinity on every chat ingress", () => {
     test(`${path}: state carried in an envelope keeps the conversation on the key that issued it`, async (ctx) => {
       if (!app) return ctx.skip();
       const first = await post(path, carried.first);
-      expect(carried.envelope(first)).toMatch(/^aisix_enc_v1:state_v1\./);
+      expect(carried.envelope(first)).toMatch(/^aisix_enc_v1:state_v2\./);
       const origin = received.at(-1)!.member;
       for (let i = 0; i < FOLLOW_UPS; i++) {
         const sent = received.length;
@@ -352,23 +354,25 @@ describe("context affinity on every chat ingress", () => {
     expect(new Set(received.slice(sent).map((r) => r.member))).toEqual(new Set(["gem-a", "claude-a"]));
   });
 
-  test("count_tokens counts on a member that can count, whatever key issued the history's state", async (ctx) => {
+  test("count_tokens counts for the member whose key issued the history's state", async (ctx) => {
     if (!app) return ctx.skip();
     const messages = INGRESSES["/v1/messages"];
     const gemini = await post("/v1/messages", messages.first("gem-a"));
     const body = messages.followUp("count-group", gemini) as Record<string, unknown>;
     delete body.max_tokens;
     const sent = received.length;
+    // The group's first member would answer 7. `gem-a` issued the state, so
+    // it serves the turn, and the gateway counts for it.
     const counted = await post("/v1/messages/count_tokens", body);
-    expect(counted.input_tokens).toBe(7);
-    expect(received.slice(sent).map((r) => r.member)).toEqual(["anth-a"]);
+    expect(counted.input_tokens).toBeGreaterThan(7);
+    expect(received.slice(sent)).toEqual([]);
   });
 
   test("reasoning a Claude publisher issued does not hold the conversation on one member", async (ctx) => {
     if (!app) return ctx.skip();
     const first = await post("/v1/responses", INGRESSES["/v1/responses"].first("claude-group"));
     const reasoning = first.output.find((i: any) => i.type === "reasoning");
-    expect(reasoning?.encrypted_content).toMatch(/^aisix_enc_v1:state_v1\./);
+    expect(reasoning?.encrypted_content).toMatch(/^aisix_enc_v1:state_v2\./);
     const sent = received.length;
     for (let i = 0; i < FOLLOW_UPS; i++) {
       await post("/v1/responses", INGRESSES["/v1/responses"].followUp("claude-group", first));

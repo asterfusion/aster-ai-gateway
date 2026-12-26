@@ -171,8 +171,6 @@ pub async fn image_edits(
                 &routing.attempts,
                 /* terminal_last */ false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             crate::images::emit_usage_event(
@@ -257,8 +255,6 @@ pub async fn image_edits(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -278,6 +274,7 @@ pub async fn image_edits(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -419,7 +416,7 @@ async fn dispatch(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let resolved_chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let resolved_chain = state.resolve_guardrails(&guardrail_ctx);
     let applied_guardrails = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
     let mut redactions = crate::redact::RedactionCounts::new();
@@ -444,9 +441,14 @@ async fn dispatch(
         // that carry nothing to match.
         {
             let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let (verdict, hits) =
-                aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-            monitor_hits.extend(hits);
+            let verdict = crate::redact::screen_body(
+                &resolved_chain,
+                crate::redact::ScreenedText::Request(&chat),
+                &mut redactions,
+                &mut monitor_hits,
+                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+            )
+            .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -466,7 +468,6 @@ async fn dispatch(
                     crate::dispatch::mask_prompt_fields(
                         &resolved_chain.without_audit(),
                         &mut fields,
-                        &mut crate::redact::RedactionCounts::new(),
                     );
                     crate::usage_attr::note_failure_request(snapshot, || {
                         captured_edit_fields(&fields)
@@ -479,7 +480,6 @@ async fn dispatch(
                 ));
             }
         }
-        crate::dispatch::mask_prompt_fields(&resolved_chain, &mut fields, &mut redactions);
     }
 
     // Content capture (#700): the image/mask bytes are NOT captured — a

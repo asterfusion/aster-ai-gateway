@@ -19,7 +19,12 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/bin"
 
-old=$(date -u -d '10 days ago' +%Y-%m-%dT%H:%M:%SZ)
+# One clock sample for every fixture timestamp. `date -d 'N days ago'` is
+# relative to "now", so a second boundary between the default rows and the
+# `-fips` extras would reorder DELETEs and flake `fips-variant`.
+now=$(date -u +%s)
+ago() { date -u -d "@$((now - $1 * 86400))" +%Y-%m-%dT%H:%M:%SZ; }
+old=$(ago 10)
 digest() { printf 'sha256:%064d' "$1"; }
 
 # The stubbed gh answers each call from a queue file named after the call
@@ -87,8 +92,9 @@ run() {
   mkdir -p "$FIXTURE"
   : > "$FIXTURE/calls"
   for i in 1 2 3 4 5; do
-    printf '%s\t%s\t%s\tsha-%s\n' "$i" "$(digest "$i")" "$(date -u -d "$((20 - i)) days ago" +%Y-%m-%dT%H:%M:%SZ)" "$i"
+    printf '%s\t%s\t%s\tsha-%s\n' "$i" "$(digest "$i")" "$(ago "$((20 - i))")" "$i"
   done > "$FIXTURE/img.tsv"
+  printf '%s' "${EXTRA_IMG:-}" >> "$FIXTURE/img.tsv"
   {
     for i in 1 2; do
       printf '%s\t%s\t%s\t%s\n' "10$i" "sha256:$(printf '%064d' "$((900 + i))")" "$old" "sha256-$(printf '%064d' "$i").sig"
@@ -97,7 +103,7 @@ run() {
   } > "$FIXTURE/notary.tsv"
   # Rows a failed listing prints. Each would add a DELETE if it leaked into
   # the plan: an older main build, and another signature of image 1.
-  printf '50\t%s\t%s\tsha-50\n' "$(digest 50)" "$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%SZ)" > "$FIXTURE/img.leak"
+  printf '50\t%s\t%s\tsha-50\n' "$(digest 50)" "$(ago 30)" > "$FIXTURE/img.leak"
   printf '150\tsha256:%064d\t%s\tsha256-%064d.sig\n' 950 "$old" 1 > "$FIXTURE/notary.leak"
   for q; do tr ' ' '\n' <<<"${q#*=}" > "$FIXTURE/${q%%=*}"; done
   PATH="$root/bin:$PATH" IMAGES=t/img NOTARY_IMAGE="${NOTARY_IMAGE-t/notary}" MAIN_KEEP=3 \
@@ -143,5 +149,17 @@ grep -q 'notary signature cleanup skipped (NOTARY_IMAGE is empty)' "$root/skip-e
   || { echo "FAIL skip-empty-notary: missing skip note in report"; fail=1; }
 grep -q 'signatures 0; 2 of 2 DELETEs' "$root/skip-empty-notary/out" \
   || { echo "FAIL skip-empty-notary: unexpected report"; fail=1; }
+
+# The `-fips` variant's main builds are kept by their own count: five more,
+# ids 11-15, each built beside its default twin, the oldest carrying
+# `dev-fips`. MAIN_KEEP=3 of them stay, the `dev-fips` one with them, so only
+# id 12 goes besides the default variant's two.
+fips_rows=""
+for i in 1 2 3 4 5; do
+  tags="sha-$i-fips"
+  [ "$i" = 1 ] && tags="$tags,dev-fips"
+  fips_rows+=$(printf '%s\t%s\t%s\t%s' "1$i" "$(digest "1$i")" "$(ago "$((20 - i))")" "$tags")$'\n'
+done
+EXTRA_IMG="$fips_rows" run fips-variant 0 "101 1 102 2 12"
 
 exit "$fail"

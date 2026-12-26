@@ -120,6 +120,8 @@ async function startOtlpReceiver(): Promise<OtlpReceiver> {
       res.end("{}");
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -320,7 +322,7 @@ describe("an answer whose content is an array of parts", () => {
         {
           type: "thinking",
           thinking: THINKING,
-          signature: signed ? expect.stringMatching(/^aisix_enc_v1:state_v1\./) : "",
+          signature: signed ? expect.stringMatching(/^aisix_enc_v1:state_v2\./) : "",
         },
         { type: "text", text: ANSWER },
       ]);
