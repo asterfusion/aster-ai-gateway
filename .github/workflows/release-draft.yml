@@ -77,18 +77,35 @@ jobs:
           # previous stable one and auto-detection is correct.
           # /releases/latest is defined as the newest published release that is
           # neither a draft nor a prerelease — exactly the range start we want.
-          # 404s when there is none yet.
-          PREV=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null || true)
-          if [ -n "$PREV" ] && [ "$PREV" != "null" ] && [ "$PREV" != "$TAG" ]; then
+          # 404s when there is none yet. On that 404, `gh api` still writes the
+          # JSON error body to stdout, so PREV is taken only when the call
+          # succeeds and the value looks like a tag.
+          PREV=""
+          if latest_tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null); then
+            case "$latest_tag" in
+              ""|null|"$TAG"|*'{'*|*' '*|*$'\t'*|*$'\n'*|*$'\r'*)
+                ;;
+              *)
+                PREV="$latest_tag"
+                ;;
+            esac
+          fi
+          if [ -n "$PREV" ]; then
             set -- -f previous_tag_name="$PREV"
             echo "changelog range: $PREV..$TAG"
           else
             set --
             echo "changelog range: auto-detected (no previous stable release)"
           fi
-          gh api "repos/$REPO/releases/generate-notes" \
-            -f tag_name="$TAG" "$@" --jq .body >> release-body.md \
-            || printf '## What'"'"'s Changed\n' >> release-body.md
+          notes_tmp=$(mktemp)
+          if gh api "repos/$REPO/releases/generate-notes" \
+               -f tag_name="$TAG" "$@" --jq .body 2>/dev/null > "$notes_tmp" \
+             && [ -s "$notes_tmp" ]; then
+            cat "$notes_tmp" >> release-body.md
+          else
+            printf '## What'"'"'s Changed\n' >> release-body.md
+          fi
+          rm -f "$notes_tmp"
 
           # Pre-release tags (v0.4.0-rc.1) get the prerelease flag.
           case "$TAG" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
