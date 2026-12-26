@@ -68,13 +68,16 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: asterfusion/aster-ai-gateway
   # Fork (asterfusion/aster-ai-gateway): the upstream Docker Hub mirror (api7
-  # org, DOCKER_* secrets) and cosign signing into <registry>/api7/notary rely
-  # on api7-owned secrets and packages, so both are off here unless a
-  # repository variable opts in (Settings -> Variables -> Actions):
+  # org, DOCKER_* secrets) relies on api7-owned secrets, and cosign signing
+  # into <registry>/asterfusion/notary is off here unless a repository
+  # variable opts in (Settings -> Variables -> Actions):
   #   DOCKERHUB_MIRROR=true  mirror release tags to secrets.DOCKER_REGISTRY
   #   COSIGN_SIGN=true       keyless-sign the pushed manifest lists
+  #   NOTARY_IMAGE           optional override of the notary package
+  #                          (default asterfusion/notary)
   DOCKERHUB_MIRROR: ${{ vars.DOCKERHUB_MIRROR == 'true' }}
   COSIGN_SIGN: ${{ vars.COSIGN_SIGN == 'true' }}
+  NOTARY_IMAGE: ${{ vars.NOTARY_IMAGE || 'asterfusion/notary' }}
 
 permissions:
   contents: read
@@ -692,7 +695,7 @@ jobs:
       #
       # Once every repository's index exists, each is signed by that digest —
       # keyless (GitHub OIDC), same scheme as api7-ee-3-gateway — so the
-      # signature never depends on where a tag points afterwards. Signatures land in a sibling <registry>/api7/notary
+      # signature never depends on where a tag points afterwards. Signatures land in a sibling <registry>/asterfusion/notary
       # repo, so `cosign verify` must set COSIGN_REPOSITORY to the same value.
       - name: Create and sign manifest lists
         working-directory: ${{ runner.temp }}/digests
@@ -734,8 +737,8 @@ jobs:
           fi
           while read -r -u 3 repo digest; do
             registry="${repo%%/*}"
-            echo "Signing ${repo}@${digest} (notary: ${registry}/api7/notary)"
-            COSIGN_REPOSITORY="${registry}/api7/notary" \
+            echo "Signing ${repo}@${digest} (notary: ${registry}/${NOTARY_IMAGE})"
+            COSIGN_REPOSITORY="${registry}/${NOTARY_IMAGE}" \
               "$GITHUB_WORKSPACE"/scripts/registry-retry.sh \
               cosign sign --yes --recursive "${repo}@${digest}" < /dev/null
           done 3< "$RUNNER_TEMP/index-digests.txt"
