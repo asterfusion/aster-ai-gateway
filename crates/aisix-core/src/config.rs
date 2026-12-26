@@ -118,8 +118,9 @@ pub struct Config {
     /// gateway serving the same callers. Unset, and without that resource,
     /// the files, batches, fine-tuning and videos endpoints answer 503. It also
     /// seals the reasoning state a translated `/v1/responses` turn hands the
-    /// client to replay; without it that state is not carried. A secret:
-    /// supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
+    /// client to replay, and the response ids that endpoint returns; without
+    /// it that state is not carried and those ids are the provider's own. A
+    /// secret: supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
     #[serde(default)]
     pub id_signing_key: Option<crate::models::HmacSecret>,
     /// Keys the loaded file or environment carried that name no setting:
@@ -808,8 +809,8 @@ pub struct ProxyConfig {
     #[serde(default, deserialize_with = "deserialize_url_rewrites")]
     pub url_rewrites: Vec<UrlRewriteRule>,
     /// Send the debug response headers on `/v1/chat/completions`,
-    /// `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses` and the
-    /// Gemini endpoints: `x-aisix-call-id`, `x-aisix-served-by`,
+    /// `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`,
+    /// `/v1/responses/input_tokens` and the Gemini endpoints: `x-aisix-call-id`, `x-aisix-served-by`,
     /// `x-aisix-route` and, where the response cache applies (chat
     /// completions and Gemini), `x-aisix-cache`, `x-aisix-cache-layer` and
     /// `x-aisix-cache-similarity`. Off by default, because
@@ -1278,6 +1279,31 @@ pub struct TlsConfig {
     /// key shares.
     #[serde(default = "default_true")]
     pub post_quantum_key_exchange: bool,
+    /// Lowest TLS version this listener accepts: `TLSv1.2` or `TLSv1.3`.
+    /// Absent, TLS 1.2 and TLS 1.3 are both accepted.
+    #[serde(default)]
+    pub min_version: Option<TlsMinVersion>,
+    /// Key-exchange groups this listener accepts, by IANA TLS Supported
+    /// Groups name (`X25519MLKEM768`, `x25519`, `secp256r1`, `secp384r1`,
+    /// …), matched case-insensitively, most preferred first. A client
+    /// that offers none of them is refused — there is no fallback to
+    /// another group. Absent, the TLS library's default groups apply.
+    ///
+    /// Cannot be combined with `post_quantum_key_exchange: false`; an
+    /// empty list, or a name this build's crypto provider does not offer,
+    /// fails the boot.
+    #[serde(default)]
+    pub key_exchange_groups: Option<Vec<String>>,
+}
+
+/// The lowest TLS protocol version a TLS block negotiates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub enum TlsMinVersion {
+    #[serde(rename = "TLSv1.2")]
+    Tls12,
+    #[serde(rename = "TLSv1.3")]
+    Tls13,
 }
 
 /// One entry of [`ProxyConfig::listeners`].
@@ -1872,9 +1898,9 @@ pub struct UpstreamConfig {
     /// each retry re-sends the full request body, and stacks on top of any
     /// retry the provider's own edge performs.
     pub retries: u32,
-    /// Trust settings for the TLS handshake with every upstream peer —
-    /// see [`OutboundTlsConfig`].
-    pub tls: OutboundTlsConfig,
+    /// Trust and handshake settings for every TLS connection the gateway
+    /// opens to an upstream peer — see [`UpstreamTlsConfig`].
+    pub tls: UpstreamTlsConfig,
     /// Downloading a chat request's media URL for an upstream that cannot
     /// read one itself — see [`MediaFetchConfig`].
     pub media_fetch: MediaFetchConfig,
@@ -1889,8 +1915,8 @@ pub struct UpstreamConfig {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct BedrockUpstreamConfig {
-    /// Base URL of Bedrock Mantle, where `/v1/messages/count_tokens` for a
-    /// Claude model is counted when `bedrock-runtime`'s CountTokens refuses
+    /// Base URL of Bedrock Mantle, where a token count for a Claude model is
+    /// asked when `bedrock-runtime`'s CountTokens refuses
     /// that model (`POST {mantle_endpoint}/anthropic/v1/messages/count_tokens`,
     /// signed with the provider key's credentials). `null` (the default)
     /// derives the public regional host from the provider key's region,
@@ -1993,7 +2019,7 @@ impl Default for UpstreamConfig {
             pool_idle_timeout_secs: 30,
             pool_max_idle_per_host: None,
             retries: DEFAULT_UPSTREAM_RETRIES,
-            tls: OutboundTlsConfig::default(),
+            tls: UpstreamTlsConfig::default(),
             media_fetch: MediaFetchConfig::default(),
             bedrock: BedrockUpstreamConfig::default(),
         }
@@ -2083,6 +2109,90 @@ impl OutboundTlsConfig {
     /// the client it built before this block existed.
     pub fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+}
+
+/// `upstream.tls`: the [`OutboundTlsConfig`] trust settings, plus the
+/// handshake policy that governs every TLS connection the gateway opens.
+///
+/// The two policy keys reach further than the trust settings: besides
+/// the upstream peers, they also govern the connections to Redis, etcd,
+/// the control plane, object-store exports and the AWS SDK, which is why
+/// they exist only here and not on a `redis.tls` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct UpstreamTlsConfig {
+    /// Path to a PEM file holding one or more certificates to trust as
+    /// issuers, for upstreams whose certificate is signed by a private
+    /// or enterprise CA. Additive to the built-in roots.
+    pub ca_file: Option<String>,
+    /// Path to a PEM client certificate presented to upstreams that
+    /// require mutual TLS. Must be set together with `client_key_file`.
+    pub client_cert_file: Option<String>,
+    /// Path to the PEM private key for `client_cert_file`.
+    pub client_key_file: Option<String>,
+    /// Whether the upstream's certificate is verified at all. See
+    /// [`OutboundTlsConfig::verify`].
+    pub verify: bool,
+    /// Enable hybrid post-quantum key exchange (`X25519MLKEM768`) on
+    /// outbound TLS 1.3 handshakes. See
+    /// [`OutboundTlsConfig::post_quantum_key_exchange`], including the
+    /// connections it does not reach.
+    pub post_quantum_key_exchange: bool,
+    /// Lowest TLS version the gateway negotiates on any TLS connection it
+    /// opens: `TLSv1.2` or `TLSv1.3`. Absent, TLS 1.2 and TLS 1.3 are both
+    /// offered.
+    ///
+    /// Unlike the trust settings above, this governs every outbound TLS
+    /// connection: upstream peers, Redis, etcd, the control plane,
+    /// object-store exports and the AWS SDK.
+    pub min_version: Option<TlsMinVersion>,
+    /// Key-exchange groups offered on every TLS connection the gateway
+    /// opens, by IANA TLS Supported Groups name (`X25519MLKEM768`,
+    /// `x25519`, `secp256r1`, `secp384r1`, …), matched case-insensitively,
+    /// most preferred first. A peer that supports none of them is refused —
+    /// there is no fallback to another group. Absent, the TLS library's
+    /// default groups apply.
+    ///
+    /// Reaches the same connections as `min_version`. While it is set, a
+    /// Provider Key's `tls.post_quantum_key_exchange: false` is ignored
+    /// with a warning. Cannot be combined with
+    /// `post_quantum_key_exchange: false`; an empty list, or a name this
+    /// build's crypto provider does not offer, fails the boot.
+    pub key_exchange_groups: Option<Vec<String>>,
+}
+
+impl Default for UpstreamTlsConfig {
+    fn default() -> Self {
+        let trust = OutboundTlsConfig::default();
+        Self {
+            ca_file: trust.ca_file,
+            client_cert_file: trust.client_cert_file,
+            client_key_file: trust.client_key_file,
+            verify: trust.verify,
+            post_quantum_key_exchange: trust.post_quantum_key_exchange,
+            min_version: None,
+            key_exchange_groups: None,
+        }
+    }
+}
+
+impl UpstreamTlsConfig {
+    /// Whether anything here departs from the default behaviour.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The trust settings, in the shape every outbound TLS block shares.
+    pub fn trust(&self) -> OutboundTlsConfig {
+        OutboundTlsConfig {
+            ca_file: self.ca_file.clone(),
+            client_cert_file: self.client_cert_file.clone(),
+            client_key_file: self.client_key_file.clone(),
+            verify: self.verify,
+            post_quantum_key_exchange: self.post_quantum_key_exchange,
+        }
     }
 }
 
@@ -2333,6 +2443,9 @@ const ENV_LIST_PARSE_KEYS: &[&str] = &[
     "ratelimit.redis.nodes",
     "ratelimit.redis.sentinels",
     "outbound.ssrf_protection.allowed_hosts",
+    "upstream.tls.key_exchange_groups",
+    "proxy.tls.key_exchange_groups",
+    "admin.tls.key_exchange_groups",
 ];
 
 /// The `AISIX_*` variable among `names` that set `key` or a value
@@ -2676,11 +2789,7 @@ impl Config {
             // on one address co-bind happily and the kernel then hands
             // each connection to whichever entry's accept loop it picks —
             // a port that answers TLS or plaintext at random when the two
-            // entries differ in `tls`. On the shared runtime it is an
-            // `EADDRINUSE` raised after the first-configuration gate,
-            // which is exactly the arbitrarily-late failure the boot probe
-            // exists to prevent (and the probe cannot see it either: it
-            // drops each socket before binding the next).
+            // entries differ in `tls`.
             if let Some(first) = bound.iter().position(|seen| *seen == addr) {
                 return Err(BootstrapError::Config(format!(
                     "proxy.listeners[{i}].addr {addr} is already bound by \
@@ -4127,6 +4236,48 @@ admin:
         out
     }
 
+    /// The required string fields of every block on the way to `key`
+    /// (`proxy.tls.cert_file` for `proxy.tls.key_exchange_groups`): an
+    /// optional block an env var brings into existence must still
+    /// deserialize.
+    fn required_strings_on_the_way(key: &str) -> Vec<String> {
+        fn resolve<'a>(
+            mut v: &'a serde_json::Value,
+            defs: &'a serde_json::Value,
+        ) -> &'a serde_json::Value {
+            loop {
+                if let Some(r) = v.get("$ref").and_then(|r| r.as_str()) {
+                    v = &defs[r.trim_start_matches("#/definitions/")];
+                } else if let Some(one) = ["allOf", "anyOf"].iter().find_map(|k| {
+                    v.get(*k)
+                        .and_then(|a| a.as_array())
+                        .and_then(|a| a.iter().find(|x| x["type"] != "null"))
+                }) {
+                    v = one;
+                } else {
+                    return v;
+                }
+            }
+        }
+        let root = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
+        let defs = &root["definitions"];
+        let resolve = |v| resolve(v, defs);
+        let segments: Vec<&str> = key.split('.').collect();
+        let mut out = Vec::new();
+        let mut v = resolve(&root);
+        for depth in 0..segments.len() - 1 {
+            v = resolve(&v["properties"][segments[depth]]);
+            let prefix = segments[..=depth].join(".");
+            for field in v["required"].as_array().into_iter().flatten() {
+                let field = field.as_str().unwrap();
+                if resolve(&v["properties"][field])["type"] == "string" {
+                    out.push(format!("{prefix}.{field}"));
+                }
+            }
+        }
+        out
+    }
+
     /// The env value that sets a two-element (scalar) or one-element
     /// (struct) sequence, and the serialized value it must produce.
     fn env_sample(key: &str, item: &serde_json::Value) -> (String, serde_json::Value) {
@@ -4209,6 +4360,15 @@ admin:
                 }
             }
             child.env("AISIX_PROXY__ADDR", "0.0.0.0:3000");
+            for key in samples
+                .iter()
+                .flat_map(|(key, _, _)| required_strings_on_the_way(key))
+            {
+                child.env(
+                    format!("AISIX_{}", key.to_uppercase().replace('.', "__")),
+                    "x",
+                );
+            }
             for (key, env, _) in &samples {
                 child.env(
                     format!("AISIX_{}", key.to_uppercase().replace('.', "__")),
@@ -5682,6 +5842,105 @@ cache:
                 .tls
                 .post_quantum_key_exchange
         );
+    }
+
+    #[test]
+    fn tls_handshake_policy_keys_are_read_on_every_tls_block() {
+        let f = write_yaml(
+            r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+  listeners:
+    - addr: "0.0.0.0:3443"
+      tls:
+        cert_file: "/c.pem"
+        key_file: "/k.pem"
+        min_version: "TLSv1.3"
+        key_exchange_groups: ["X25519MLKEM768"]
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+  tls:
+    cert_file: "/a.pem"
+    key_file: "/ak.pem"
+    min_version: "TLSv1.2"
+upstream:
+  tls:
+    min_version: "TLSv1.3"
+    key_exchange_groups: ["X25519MLKEM768", "x25519"]
+"#,
+        );
+        let cfg = Config::load_from_path(Some(f.path())).unwrap();
+        assert!(cfg.ignored_keys().is_empty(), "{:?}", cfg.ignored_keys());
+        let listener = cfg.proxy.listeners[0].tls.as_ref().unwrap();
+        assert_eq!(listener.min_version, Some(TlsMinVersion::Tls13));
+        assert_eq!(
+            listener.key_exchange_groups.as_deref(),
+            Some(&["X25519MLKEM768".to_string()][..])
+        );
+        let admin = cfg.admin.tls.as_ref().unwrap();
+        assert_eq!(admin.min_version, Some(TlsMinVersion::Tls12));
+        assert_eq!(admin.key_exchange_groups, None);
+        assert_eq!(cfg.upstream.tls.min_version, Some(TlsMinVersion::Tls13));
+        assert_eq!(
+            cfg.upstream.tls.key_exchange_groups.as_deref(),
+            Some(&["X25519MLKEM768".to_string(), "x25519".to_string()][..])
+        );
+        assert!(!cfg.upstream.tls.is_default());
+
+        let default = write_yaml(ENV_TEST_CONFIG);
+        let cfg = Config::load_from_path(Some(default.path())).unwrap();
+        assert_eq!(cfg.upstream.tls.min_version, None);
+        assert_eq!(cfg.upstream.tls.key_exchange_groups, None);
+        assert!(cfg.upstream.tls.is_default());
+    }
+
+    #[test]
+    fn an_unknown_min_version_is_rejected_at_boot() {
+        let f = write_yaml(
+            r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+upstream:
+  tls:
+    min_version: "TLSv1.1"
+"#,
+        );
+        let err = Config::load_from_path(Some(f.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("upstream.tls.min_version"), "{err}");
+    }
+
+    #[test]
+    fn key_exchange_groups_take_a_comma_separated_env_override() {
+        if !in_child_with_env(
+            "key_exchange_groups_take_a_comma_separated_env_override",
+            "TEST_ENV_KEY_EXCHANGE_GROUPS_CHILD",
+            &[
+                (
+                    "AISIX_UPSTREAM__TLS__KEY_EXCHANGE_GROUPS",
+                    "X25519MLKEM768,x25519",
+                ),
+                ("AISIX_UPSTREAM__TLS__MIN_VERSION", "TLSv1.3"),
+            ],
+        ) {
+            return;
+        }
+        let f = write_yaml(ENV_TEST_CONFIG);
+        let cfg = Config::load_from_path(Some(f.path())).unwrap();
+        assert_eq!(
+            cfg.upstream.tls.key_exchange_groups.as_deref(),
+            Some(&["X25519MLKEM768".to_string(), "x25519".to_string()][..])
+        );
+        assert_eq!(cfg.upstream.tls.min_version, Some(TlsMinVersion::Tls13));
     }
 
     /// Half an identity is silently dropped by every TLS stack and then

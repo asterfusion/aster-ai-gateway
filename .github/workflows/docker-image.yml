@@ -38,6 +38,18 @@ name: docker-image
 # vulnerabilities; the `merge` job assembles the tag set from those digests,
 # one manifest list per registry, and signs it. Nothing is tagged until both
 # legs build and pass the scan.
+#
+# Variants. Every tag above is published twice: as itself, and with a
+# `-fips` suffix (:dev-fips, :sha-<shortsha>-fips, :X.Y.Z-fips,
+# :latest-fips, :ci-test-<shortsha>-fips, :<dispatch tag>-fips) for the
+# build whose TLS and own cryptography run on the AWS-LC FIPS module
+# (`scripts/build-image-binary.sh <mode> fips`). Same Dockerfile, same base,
+# same build mode; each variant is its own pair of legs, scans and manifest
+# list, and moves :latest-fips exactly when the default variant moves :latest.
+# A `-fips` job never holds back the default images: its failure stops only
+# the `-fips` tags (`continue-on-error` on those jobs, and `merge` checking
+# its own variant's builds and scans), and a release missing them is caught
+# by the release runbook.
 # The Admin API OpenAPI document is published by its own `openapi` job, which
 # never logs in to a registry: it compiles the workspace, and so runs every
 # dependency's build script, with no registry credential on the runner.
@@ -88,7 +100,7 @@ concurrency:
 
 jobs:
   build:
-    name: build (${{ matrix.arch }})
+    name: build (${{ matrix.arch }}${{ matrix.suffix }})
     runs-on: ${{ matrix.runner }}
     strategy:
       # Both architectures are reported independently: an arm64-only failure
@@ -101,11 +113,26 @@ jobs:
             # glibc (2.39), which must not be newer than the runtime image's.
             runner: ubuntu-24.04
             platform: linux/amd64
+            variant: default
+            suffix: ""
           - arch: arm64
             # GitHub-hosted arm64, free for this public repository. Native,
             # not QEMU — see the architecture note at the top.
             runner: ubuntu-24.04-arm
             platform: linux/arm64
+            variant: default
+            suffix: ""
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+            variant: fips
+            suffix: "-fips"
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            variant: fips
+            suffix: "-fips"
+    continue-on-error: ${{ matrix.variant == 'fips' }}
     # A PGO build (#967) compiles the workspace twice (instrumented +
     # optimized) with a training run in between, from a cold cache: only
     # stable release tags take that path (see "Decide build mode"), but the
@@ -192,7 +219,11 @@ jobs:
 
       - uses: ./.github/actions/setup-protoc
 
-      # Dependencies restore from a cache keyed by architecture and profile.
+      - uses: ./.github/actions/setup-fips-toolchain
+        if: matrix.variant == 'fips'
+
+      # Dependencies restore from a cache keyed by architecture, profile and
+      # variant.
       # Only main saves: a cache written by a tag run is visible to that tag
       # alone (GitHub scopes caches to the ref that wrote them, plus the
       # default branch), so saving there would only spend the repository's
@@ -201,7 +232,7 @@ jobs:
       # their dependencies cold (the profiles' artifacts are not shared).
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          shared-key: docker-image-${{ matrix.arch }}-${{ steps.pgomode.outputs.profile }}
+          shared-key: docker-image-${{ matrix.arch }}-${{ steps.pgomode.outputs.profile }}${{ matrix.suffix }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Same short sha the `type=sha,prefix=sha-` tag uses, stamped into
@@ -213,6 +244,7 @@ jobs:
       - name: Build the aisix binary
         env:
           PROFILE: ${{ steps.pgomode.outputs.profile }}
+          VARIANT: ${{ matrix.variant }}
           AISIX_BUILD_SHA: ${{ steps.shortsha.outputs.value }}
         run: |
           set -eu
@@ -221,13 +253,17 @@ jobs:
             refs/tags/v*) AISIX_BUILD_VERSION="${GITHUB_REF_NAME#v}" ;;
           esac
           export AISIX_BUILD_VERSION
-          scripts/build-image-binary.sh "$PROFILE"
+          if [ "$VARIANT" = fips ]; then
+            scripts/build-image-binary.sh "$PROFILE" fips
+          else
+            scripts/build-image-binary.sh "$PROFILE"
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4.8.0
+        uses: ./.github/actions/registry-login
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -238,7 +274,7 @@ jobs:
       # builds stay GHCR-only.
       - name: Log in to Docker Hub
         if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_MIRROR == 'true'
-        uses: docker/login-action@v4.8.0
+        uses: ./.github/actions/registry-login
         with:
           registry: ${{ secrets.DOCKER_REGISTRY }}
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -261,6 +297,7 @@ jobs:
           # every stable semver tag) is turned off so it cannot bypass that.
           flavor: |
             latest=false
+            suffix=${{ matrix.suffix }}
           tags: |
             type=raw,value=dev,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
             type=sha,prefix=sha-,format=short,enable=${{ steps.shortsha.outputs.scratch != 'true' }}
@@ -293,11 +330,32 @@ jobs:
           esac
           echo "value=$repos" >> "$GITHUB_OUTPUT"
 
+      # The build step makes one attempt at the registry, so the base image is
+      # put in the builder's store beforehand, where the pull can be retried.
+      # The build then takes it by digest: a tag is resolved at the registry
+      # again even when the image is already in the store. `RUN true` is what
+      # makes the builder download the layers.
+      - name: Pull the base image
+        id: base
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          base="$(sed -n 's/^FROM \([^ ]*\).*/\1/p' Dockerfile)"
+          digest="$(scripts/registry-retry.sh docker buildx imagetools inspect \
+            --format '{{.Manifest.Digest}}' "$base")"
+          mkdir "$RUNNER_TEMP/base"
+          printf 'FROM %s@%s\nRUN true\n' "$base" "$digest" > "$RUNNER_TEMP/base/Dockerfile"
+          scripts/registry-retry.sh docker buildx build --platform "$PLATFORM" \
+            --output type=cacheonly "$RUNNER_TEMP/base"
+          echo "context=$base=docker-image://$base@$digest" >> "$GITHUB_OUTPUT"
+
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
+          build-contexts: ${{ steps.base.outputs.context }}
           platforms: ${{ matrix.platform }}
           # Pushed untagged and addressed by digest: the tags belong to the
           # manifest list `merge` builds out of both legs. A tag written here
@@ -312,15 +370,22 @@ jobs:
       # `aisix --version` / dashboard dp_version from ever regressing to
       # a stale crate version again (QA v0.3.0 finding: 0.3.0 image
       # reported 0.1.0).
+      # The `-fips` binary appends the FIPS module it runs on.
       - name: Verify self-reported version matches the release tag
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -eux
           VER="${GITHUB_REF_NAME#v}"
           IMG="${REGISTRY}/${IMAGE_NAME}@${{ steps.build.outputs.digest }}"
           scripts/registry-retry.sh docker pull "$IMG"
-          docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version | tee /tmp/aisix-version
-          grep -qx "aisix ${VER}" /tmp/aisix-version
+          line="$(docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version)"
+          if [ "$VARIANT" = fips ]; then
+            [[ "$line" == "aisix ${VER} (AWS-LC FIPS "[0-9]*")" ]]
+          else
+            test "$line" = "aisix ${VER}"
+          fi
 
       # Non-tag images get BUILD_VERSION="" and the short sha, so the binary
       # must report `dev+sha-<short>` — the same string the `Server` header,
@@ -330,13 +395,18 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           SHORT_SHA: ${{ steps.shortsha.outputs.value }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -eux
           IMG="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
           scripts/registry-retry.sh docker pull "$IMG"
-          docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version | tee /tmp/aisix-version
+          line="$(docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version)"
           test -n "$SHORT_SHA"
-          grep -qxF "aisix dev+sha-${SHORT_SHA}" /tmp/aisix-version
+          if [ "$VARIANT" = fips ]; then
+            [[ "$line" == "aisix dev+sha-${SHORT_SHA} (AWS-LC FIPS "[0-9]*")" ]]
+          else
+            test "$line" = "aisix dev+sha-${SHORT_SHA}"
+          fi
 
       # Fail-closed release gate (#967): every image built with PGO=on must
       # carry the proof marker the build script stages only after the
@@ -379,7 +449,9 @@ jobs:
           set -eux
           IMAGE="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
           scripts/registry-retry.sh docker pull "$IMAGE"
-          docker run -d --name smoke-etcd -p 2379:2379 ghcr.io/api7/etcd:v3.5.18 \
+          ETCD_IMAGE=ghcr.io/api7/etcd:v3.5.18
+          scripts/registry-retry.sh docker pull "$ETCD_IMAGE"
+          docker run -d --name smoke-etcd -p 2379:2379 "$ETCD_IMAGE" \
             etcd --listen-client-urls=http://0.0.0.0:2379 \
                  --advertise-client-urls=http://127.0.0.1:2379
           cat > /tmp/smoke.yaml <<'EOF'
@@ -448,7 +520,6 @@ jobs:
             admin_keys: ["smoke-only"]
           observability:
             service_name: "aisix-uid-smoke"
-            log_level: "info"
             metrics:
               prometheus:
                 enabled: false
@@ -466,6 +537,20 @@ jobs:
           done
           docker logs uid-smoke-aisix
           test -n "$ok"
+
+      # The variant is what the binary says at startup, not what the tag
+      # says: the `-fips` image logs that FIPS 140-3 mode is on (it refuses
+      # to start otherwise), at the default log level the smoke config
+      # leaves in place; the default one does not.
+      - name: Verify the image runs in its variant's FIPS mode
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -eu
+          docker logs uid-smoke-aisix > /tmp/uid-smoke/logs 2>&1
+          if grep -q "FIPS 140-3 mode is on" /tmp/uid-smoke/logs; then fips=fips; else fips=default; fi
+          echo "variant ${VARIANT}, binary reports: ${fips}"
+          test "$fips" = "$VARIANT"
 
       # The profiling contract from #847: the shipped binary must stay
       # profileable in the field, meaning the symbol table survives into
@@ -510,7 +595,7 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ matrix.arch }}
+          name: digests-${{ matrix.variant }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -522,9 +607,10 @@ jobs:
       # contain secret.` here, handed `merge` an empty tag set, and published
       # nothing. The artifact path is not redacted.
       #
-      # Both legs compute the identical string (it derives from the ref, not
-      # the architecture), so one leg uploads it; the choice of leg is
-      # arbitrary and `merge` fails by name if the file never arrives.
+      # Both legs of a variant compute the identical string (it derives from
+      # the ref and the variant, not the architecture), so one leg uploads
+      # it; the choice of leg is arbitrary and `merge` fails by name if the
+      # file never arrives.
       - name: Export the tag set
         if: matrix.arch == 'amd64'
         env:
@@ -538,7 +624,7 @@ jobs:
         if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@v7
         with:
-          name: tagset
+          name: tagset-${{ matrix.variant }}
           path: ${{ runner.temp }}/tagset/tags.txt
           if-no-files-found: error
           retention-days: 1
@@ -554,14 +640,16 @@ jobs:
   # database that would not download, say) is re-run alone with "Re-run
   # failed jobs", without rebuilding the images.
   scan:
-    name: scan (${{ matrix.arch }})
+    name: scan (${{ matrix.arch }}, ${{ matrix.variant }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    continue-on-error: ${{ matrix.variant == 'fips' }}
     strategy:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
+        variant: [default, fips]
     permissions:
       contents: read
     steps:
@@ -573,7 +661,7 @@ jobs:
       - name: Download digest
         uses: actions/download-artifact@v8
         with:
-          name: digests-${{ matrix.arch }}
+          name: digests-${{ matrix.variant }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests
 
       - name: Resolve the image reference
@@ -597,15 +685,39 @@ jobs:
           format: table
           trivyignores: .trivyignore
 
+      # What `merge` checks before tagging this variant: a `-fips` scan may
+      # fail without failing the run, so its result has to travel by name.
+      - name: Record the passed scan
+        run: |
+          mkdir -p "${{ runner.temp }}/scanned"
+          echo "${{ matrix.arch }}" > "${{ runner.temp }}/scanned/${{ matrix.arch }}"
+
+      - name: Upload the scan record
+        uses: actions/upload-artifact@v7
+        with:
+          name: scanned-${{ matrix.variant }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/scanned/*
+          if-no-files-found: error
+          retention-days: 1
+
   # Tagging happens here and nowhere else: one manifest list per registry,
   # carrying the full tag set, assembled from the per-architecture digests
   # both legs pushed. Signing moved here with it — it is per-image, not
   # per-architecture, and must sign the manifest list customers actually pull.
   merge:
-    name: merge manifests
+    name: merge manifests (${{ matrix.variant }})
     needs: [build, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    continue-on-error: ${{ matrix.variant == 'fips' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: default
+            suffix: ""
+          - variant: fips
+            suffix: "-fips"
     permissions:
       contents: read
       packages: write
@@ -619,20 +731,27 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digests-*
+          pattern: digests-${{ matrix.variant }}-*
+          merge-multiple: true
+
+      - name: Download the scan records
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/scanned
+          pattern: scanned-${{ matrix.variant }}-*
           merge-multiple: true
 
       - name: Download the tag set
         uses: actions/download-artifact@v8
         with:
-          name: tagset
+          name: tagset-${{ matrix.variant }}
           path: ${{ runner.temp }}/tagset
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4.8.0
+        uses: ./.github/actions/registry-login
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -640,7 +759,7 @@ jobs:
 
       - name: Log in to Docker Hub
         if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_MIRROR == 'true'
-        uses: docker/login-action@v4.8.0
+        uses: ./.github/actions/registry-login
         with:
           registry: ${{ secrets.DOCKER_REGISTRY }}
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -660,12 +779,24 @@ jobs:
           echo "digests: $(ls | tr '\n' ' ')-> ${archs}"
           test "$archs" = "amd64,arm64"
 
+      # Each architecture's image passed its scan. Without this, a `-fips`
+      # leg whose scan failed would still reach the tags.
+      - name: Verify both architectures passed the scan
+        working-directory: ${{ runner.temp }}/scanned
+        run: |
+          set -eu
+          scanned="$(cat -- * 2>/dev/null | sort -u | paste -sd,)"
+          echo "scanned: ${scanned}"
+          test "$scanned" = "amd64,arm64"
+
       # Decided here, immediately before tagging, rather than when the build
       # started (a PGO build takes over an hour, and a higher tag can land
       # meanwhile), and recomputed if this job is re-run. The `openapi` job
       # makes the same decision for `openapi-latest.json`.
       - name: Decide whether this tag moves :latest
         id: latestrel
+        env:
+          SUFFIX: ${{ matrix.suffix }}
         run: |
           set -euo pipefail
           value=false
@@ -678,7 +809,7 @@ jobs:
           if [ "$value" = true ]; then
             tagset="$RUNNER_TEMP/tagset/tags.txt"
             for repo in $(sed 's/:[^:]*$//' "$tagset" | sort -u); do
-              echo "${repo}:latest" >> "$tagset"
+              echo "${repo}:latest${SUFFIX}" >> "$tagset"
             done
           fi
 
@@ -755,7 +886,8 @@ jobs:
       # have to resolve to a multi-arch index: `sha-*` and `latest` can
       # legitimately be owned by a concurrent run in another concurrency
       # group (a main push and a version tag on the same commit share
-      # `sha-*`), and `dev` is held to the same rule as the other two.
+      # `sha-*`), and `dev` is held to the same rule as the other two; their
+      # `-fips` counterparts likewise.
       - name: Verify every published tag is multi-arch
         run: |
           set -euo pipefail
@@ -763,7 +895,7 @@ jobs:
           for ref in $TAGS; do
             repo="${ref%:*}"
             case "${ref##*:}" in
-              sha-* | latest | dev)
+              sha-* | latest | dev | latest-fips | dev-fips)
                 target="$ref"
                 ;;
               *)

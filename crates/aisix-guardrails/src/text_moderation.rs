@@ -100,14 +100,12 @@ impl TextModerationGuardrail {
         cfg: &AzureContentSafetyTextModerationConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             endpoint: cfg.endpoint.trim_end_matches('/').to_owned(),
             api_key: cfg.api_key.clone(),
@@ -128,7 +126,7 @@ impl TextModerationGuardrail {
             window_overlap_size: cfg.window_overlap_size,
             max_buffer_bytes: cfg.max_buffer_bytes,
             on_buffer_exceeded: cfg.on_buffer_exceeded.clone(),
-        }
+        })
     }
 
     /// Scan `text` in ≤10 000-char chunks. Returns `Block` on the first
@@ -136,6 +134,9 @@ impl TextModerationGuardrail {
     /// `Allow` when every chunk is clean; the fail-open mapping on error.
     async fn scan(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         for chunk in chunk_text(text, MAX_TEXT_CHARS) {
+            if crate::chunk::is_blank(&chunk) {
+                continue;
+            }
             match self.analyze(&chunk).await {
                 Ok(resp) => {
                     if let Some(reason) = self.violation_reason(&resp) {
@@ -406,7 +407,7 @@ impl Guardrail for TextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = self.collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.scan(&text, self.fail_open).await
@@ -420,7 +421,7 @@ impl Guardrail for TextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         // Output uses its own fail policy (default fail-closed) so an
@@ -486,6 +487,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {

@@ -26,6 +26,17 @@ Two things the gate must not be:
   Prefer a gate that cannot throw (`ProxyClient.listModels`) over a `try/catch`
   around an SDK call.
 
+## `/status/config` lags the snapshot requests are served from
+
+The supervisor publishes a batch's snapshot before it records that batch in
+`/status/config`, so a request that sees a new row says nothing about the
+status counts. Read `applied.resource_counts` through
+`waitStatusConfigSynced(app.metricsUrl, ...seeds)` (`harness/seed.ts`), passing
+a `SeedClient` for every prefix written to: it returns counts that include
+every write made under those prefixes before the call. Polling a count until
+it reaches an expected value is fine; a baseline read once and later compared
+against is the race.
+
 ## A log line is never readable when the request that produced it returns
 
 The gateway hands every event to a bounded queue drained by a dedicated
@@ -48,6 +59,14 @@ so it bounds a count from below and never from above.** A spec asserting
 barrier that provably follows the last line it is counting, not a wait for
 the first. The barrier is a later request's own access-log line: whatever
 that request's predecessors wrote is ahead of it in the queue.
+
+## A test that waits for an exported event belongs in `test.concurrent`
+
+The gateway's exporters flush on an interval, so a test that reads its usage
+event back waits most of a second for it, and a file with hundreds of them
+runs for minutes one at a time. Give each test its own model, key or request
+id to find its event by, and mark it concurrent; a test that asserts over
+everything a mock received has to stay sequential.
 
 ## etcd is per-fork, and on CI it must be there
 

@@ -404,11 +404,18 @@ fn json_type_name(v: &serde_json::Value) -> &'static str {
 ///    access token via the SA's `token_uri`, and caches it
 ///    in-process with TTL refresh.
 ///
-/// Exactly one of the two must be set. Setting both — or neither —
-/// fails at parse time so the operator gets an actionable error
-/// before the first chat.
+/// 3. **Gateway environment** — set `auth_type: "default_chain"` and
+///    no credential fields; Google Application Default Credentials in
+///    the gateway's environment supply the token (see [`crate::adc`]).
+///
+/// Without `auth_type`, exactly one of the first two must be set.
+/// Setting both — or neither — fails at parse time so the operator
+/// gets an actionable error before the first chat.
 #[derive(Debug, Deserialize)]
 struct VertexSecret {
+    /// `default_chain`, or absent for the static credential modes.
+    #[serde(default)]
+    auth_type: Option<String>,
     /// Pre-minted GCP OAuth2 access token (operator manages refresh).
     /// Mutually exclusive with `service_account_json`.
     #[serde(default)]
@@ -455,7 +462,12 @@ impl VertexSecret {
         };
         // Name the offending field: a type error from serde would either be
         // too generic or quote the value, which may be secret material.
-        for (field, required) in [("project", true), ("region", true), ("access_token", false)] {
+        for (field, required) in [
+            ("project", true),
+            ("region", true),
+            ("access_token", false),
+            ("auth_type", false),
+        ] {
             match fields.get(field) {
                 None if required => {
                     return Err(BridgeError::InvalidUpstreamCredentials(format!(
@@ -485,6 +497,13 @@ impl VertexSecret {
         let has_sa = fields
             .get("service_account_json")
             .is_some_and(serde_json::Value::is_object);
+        let static_fields = [
+            (fields.contains_key("access_token"), "access_token"),
+            (
+                fields.contains_key("service_account_json"),
+                "service_account_json",
+            ),
+        ];
         let parsed: VertexSecret = serde_json::from_value(value).map_err(|_e| {
             BridgeError::InvalidUpstreamCredentials(if has_sa {
                 "vertex provider_key.api_key.service_account_json must be a \
@@ -495,6 +514,28 @@ impl VertexSecret {
                 format!("vertex provider_key.api_key must be {SHAPE}")
             })
         })?;
+        match parsed.auth_type.as_deref() {
+            None => {}
+            Some("default_chain") => {
+                for (present, field) in static_fields {
+                    if present {
+                        return Err(BridgeError::InvalidUpstreamCredentials(format!(
+                            "vertex provider_key.api_key carries `{field}`, which does \
+                             not apply to auth_type \"default_chain\""
+                        )));
+                    }
+                }
+                return Ok(parsed);
+            }
+            Some(_) => {
+                return Err(BridgeError::InvalidUpstreamCredentials(
+                    "vertex provider_key.api_key has an unknown `auth_type` — expected \
+                     \"default_chain\", or no `auth_type` for access_token or \
+                     service_account_json"
+                        .into(),
+                ))
+            }
+        }
         // Enforce mutual exclusion. Both-set is suspect (which one
         // wins?); neither-set is unusable. Empty-string token is a
         // distinct error so the operator gets a clearer message than
@@ -535,6 +576,9 @@ impl VertexSecret {
     /// pre-minted token verbatim if set; otherwise mints (or pulls
     /// from cache) via the bridge's [`TokenMinter`].
     async fn resolve_access_token(&self, minter: &TokenMinter) -> Result<String, BridgeError> {
+        if self.auth_type.is_some() {
+            return minter.get_default_chain_token().await;
+        }
         if let Some(token) = &self.access_token {
             return Ok(token.clone());
         }
@@ -729,9 +773,9 @@ impl Bridge for VertexBridge {
     async fn gemini_generate_content_route(
         &self,
         ctx: &BridgeContext,
-        streaming: bool,
+        action: aisix_gateway::GeminiAction,
     ) -> Result<(aisix_gateway::url_cache::EndpointUrl, HeaderMap), BridgeError> {
-        self.gemini_route(ctx, streaming).await
+        self.gemini_route(ctx, action).await
     }
 
     async fn chat_cow(
@@ -1528,7 +1572,7 @@ impl VertexBridge {
             let mut decoder = SseDecoder::new();
             let mut byte_stream = Box::pin(byte_stream);
 
-            while let Some(item) = byte_stream.next().await {
+            'outer: while let Some(item) = byte_stream.next().await {
                 let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
@@ -1543,7 +1587,7 @@ impl VertexBridge {
                         }
                         // OpenAI shim terminates with `data: [DONE]`;
                         // stop emitting on the sentinel.
-                        SseEvent::Done => {}
+                        SseEvent::Done => break 'outer,
                     }
                 }
             }
@@ -1774,7 +1818,7 @@ impl VertexBridge {
             let mut decoder = SseDecoder::new();
             let mut byte_stream = Box::pin(byte_stream);
 
-            while let Some(item) = byte_stream.next().await {
+            'outer: while let Some(item) = byte_stream.next().await {
                 let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
@@ -1789,7 +1833,7 @@ impl VertexBridge {
                         }
                         // OpenAI-compatible upstreams (Mistral / AI21)
                         // terminate with `data: [DONE]`; stop on the sentinel.
-                        SseEvent::Done => {}
+                        SseEvent::Done => break 'outer,
                     }
                 }
             }
@@ -2503,6 +2547,46 @@ mod tests {
                 );
             }
             other => panic!("expected InvalidUpstreamCredentials, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vertex_secret_accepts_default_chain_without_credential_fields() {
+        let s = VertexSecret::parse(
+            r#"{"auth_type":"default_chain","project":"p","region":"us-central1"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.auth_type.as_deref(), Some("default_chain"));
+        assert!(s.access_token.is_none() && s.service_account_json.is_none());
+    }
+
+    #[test]
+    fn vertex_secret_default_chain_rejects_static_fields_and_unknown_modes() {
+        for (secret, needle) in [
+            (
+                r#"{"auth_type":"default_chain","project":"p","region":"r","access_token":"SECRET-MARKER"}"#,
+                "`access_token`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","project":"p","region":"r","service_account_json":{"type":"service_account","private_key":"SECRET-MARKER","client_email":"e","token_uri":"u"}}"#,
+                "`service_account_json`",
+            ),
+            (
+                r#"{"auth_type":"metadata","project":"p","region":"r","access_token":"t"}"#,
+                "unknown `auth_type`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","region":"r"}"#,
+                "project is missing",
+            ),
+        ] {
+            match VertexSecret::parse(secret).unwrap_err() {
+                BridgeError::InvalidUpstreamCredentials(msg) => {
+                    assert!(msg.contains(needle), "{secret}: {msg}");
+                    assert!(!msg.contains("SECRET-MARKER"));
+                }
+                other => panic!("{secret}: {other:?}"),
+            }
         }
     }
 
@@ -3550,6 +3634,49 @@ mod tests {
             Some("mistral-large-2411"),
             "model id kept in the body (and the URL) on the stream path: {body}"
         );
+    }
+
+    /// `data: [DONE]` ends the stream even when the upstream leaves the
+    /// connection open: a consumer that finishes its response at the end of
+    /// the stream must not wait for the socket.
+    #[tokio::test]
+    async fn openai_shaped_streams_end_at_done_on_an_open_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for model in ["meta/llama-3.3-70b-instruct-maas", "mistral-large-2411"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let upstream = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 8192]).await;
+                let chunk = serde_json::json!({
+                    "id": "c", "object": "chat.completion.chunk", "model": "m",
+                    "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]
+                });
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+                     data: {chunk}\n\ndata: [DONE]\n\n"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                std::future::pending::<()>().await;
+            });
+
+            let bridge = VertexBridge::new().with_api_base_override(base);
+            let ctx = BridgeContext::new(
+                "req-1",
+                sample_model_with(model),
+                sample_pk_with_secret(valid_secret_json()),
+            );
+            let req = ChatFormat::new("alias", vec![ChatMessage::user("hi")]);
+            let stream = bridge.chat_stream(&req, &ctx).await.unwrap();
+            let chunks = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{model}: the stream did not end at [DONE]"));
+            assert_eq!(chunks.len(), 1);
+            upstream.abort();
+        }
     }
 
     /// D5.4 — AI21 streaming symmetry: same shared rail as Mistral, but

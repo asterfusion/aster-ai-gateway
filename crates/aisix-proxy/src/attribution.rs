@@ -255,6 +255,9 @@ pub(crate) struct CancelContext {
     /// the terminal row bills what the handler would have. See
     /// [`crate::token_estimate::run_recorded_on_cancel`].
     pub cancelled_usage: Option<crate::token_estimate::CancelledUsageFn>,
+    /// The audit log of each guardrail chain the request resolved. One, but
+    /// for the jobs surface, which resolves a second to scan the answer.
+    pub guardrail_audits: Vec<Arc<aisix_guardrails::GuardrailAuditLog>>,
     /// The request body as every failure row of this request reports it; only
     /// ever set under a full-content export. See
     /// [`crate::usage_attr::note_failure_request`].
@@ -645,6 +648,8 @@ struct BodyCounters {
     /// The request body was read only to be thrown away, by a refusal that
     /// decided before the body was read.
     request_discarded: AtomicBool,
+    /// See [`drain_unread_request_body`].
+    drain_unread_request: AtomicBool,
     response_bytes: AtomicU64,
     /// A streamed output capture is armed, so body frames are worth the
     /// cell's lock ([`RequestAttribution::observe_response_output`]).
@@ -977,6 +982,10 @@ impl RequestAttribution {
         self.bodies.request_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub(crate) fn drains_unread_request_body(&self) -> bool {
+        self.bodies.drain_unread_request.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn note_request_complete(&self) {
         self.bodies.request_complete.store(true, Ordering::Relaxed);
     }
@@ -1137,7 +1146,7 @@ fn write_line(line: ReadyLine, sizes: (Option<u64>, Option<u64>), span: Option<t
     }
 }
 
-tokio::task_local! {
+aisix_hooks::request_local! {
     static CURRENT: Arc<RequestAttribution>;
 }
 
@@ -1497,6 +1506,14 @@ pub(crate) fn settle_cancelled_usage() {
     with_cancel(|c| c.cancelled_usage = None);
 }
 
+/// Note the audit log of a guardrail chain this request resolved, for the
+/// row a cancelled request files. `None` (an empty chain) notes nothing.
+pub(crate) fn note_guardrail_audit(audit: crate::usage_attr::GuardrailAudit) {
+    if let Some(audit) = audit {
+        with_cancel(|c| c.guardrail_audits.push(audit));
+    }
+}
+
 /// Publish an ensemble's pending sub-calls for the cancel guard to report.
 /// See [`crate::chat::PendingEnsemble`].
 pub(crate) fn publish_ensemble(pending: crate::chat::PendingEnsemble) {
@@ -1766,6 +1783,13 @@ pub(crate) fn note_request_body_discarded() {
     let _ = CURRENT.try_with(|a| a.bodies.request_discarded.store(true, Ordering::Relaxed));
 }
 
+/// Have a request body that a refusal leaves unread drained behind the
+/// answer (`crate::RequestBodyCounter`), so the connection does not close
+/// under a client that is still sending.
+pub(crate) fn drain_unread_request_body() {
+    let _ = CURRENT.try_with(|a| a.bodies.drain_unread_request.store(true, Ordering::Relaxed));
+}
+
 /// Note the labels of the request's `downstream` end-to-end latency
 /// observation, so its `upstream` sibling is recorded under the same ones.
 ///
@@ -1880,7 +1904,7 @@ pub(crate) fn relayed_error_body() -> Option<bytes::Bytes> {
 
 /// The `provider_request_id` of the request's terminal usage event, for a
 /// line written after it on a success that has no response object of its own
-/// to read one from (`/v1/messages/count_tokens`).
+/// to read one from (a token count).
 pub(crate) fn terminal_provider_request_id() -> String {
     CURRENT
         .try_with(|a| a.lock().terminal_provider_request_id.clone())
@@ -1967,6 +1991,12 @@ pub(crate) fn attempt_used_provider_key(index: u32) -> bool {
                 .is_some_and(|response| response.received && !response.caller_credential)
         })
         .unwrap_or(false)
+}
+
+/// The attempt in flight is answered by the gateway itself: the wait
+/// [`note_attempt_started`] opened is no upstream's.
+pub(crate) fn note_attempt_answered_locally() {
+    let _ = CURRENT.try_with(|a| a.lock().upstream_clock.open = None);
 }
 
 /// Close the upstream wait [`note_upstream_wait_begin`] opened: the

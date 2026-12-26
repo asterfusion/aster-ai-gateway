@@ -94,7 +94,7 @@ pub(crate) fn build_http_client_for(
     if let Some(n) = cfg.pool_max_idle_per_host {
         b = b.pool_max_idle_per_host(n);
     }
-    if !cfg.tls.post_quantum_key_exchange {
+    if !cfg.tls.uses_library_handshake() {
         // `tls_backend_preconfigured` bypasses `add_root_certificate`,
         // `identity`, and `danger_accept_invalid_certs`, so all trust
         // roots, optional mTLS identity, verification policy, and ALPN
@@ -102,7 +102,7 @@ pub(crate) fn build_http_client_for(
         // Never fall back to PQC-enabled default TLS or `Client::new()`.
         let rustls_cfg = if std::ptr::eq(&cfg.tls, &aisix_gateway::upstream_http::config().tls) {
             if let Some(cached) =
-                &aisix_gateway::upstream_tls::reqwest_material().classical_mcp_client_config
+                &aisix_gateway::upstream_tls::reqwest_material().policy_mcp_client_config
             {
                 cached.clone()
             } else {
@@ -110,7 +110,7 @@ pub(crate) fn build_http_client_for(
                     &cfg.tls,
                     None,
                     cfg.tls.verify,
-                    false,
+                    cfg.tls.post_quantum_key_exchange,
                     true,
                     vec![b"h2".to_vec(), b"http/1.1".to_vec()],
                 )?
@@ -120,7 +120,7 @@ pub(crate) fn build_http_client_for(
                 &cfg.tls,
                 None,
                 cfg.tls.verify,
-                false,
+                cfg.tls.post_quantum_key_exchange,
                 true,
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             )?
@@ -166,7 +166,7 @@ fn shared_http_client() -> rmcp_reqwest::Client {
     CLIENT
         .get_or_init(|| {
             let cfg = aisix_gateway::upstream_http::config();
-            if !cfg.tls.post_quantum_key_exchange {
+            if !cfg.tls.uses_library_handshake() {
                 build_http_client_for(cfg).expect("configured MCP HTTP client builds")
             } else {
                 build_http_client_for(cfg).unwrap_or_else(|_| rmcp_reqwest::Client::new())
@@ -637,7 +637,7 @@ fn transport_error_redactor(
 /// broken upstream. Kept well above what MCP clients themselves accept
 /// (Claude Code already fails at 16 MiB), so a result a client could use is
 /// never the one the gateway refuses.
-const MAX_UPSTREAM_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_UPSTREAM_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 impl RmcpBridge {
     /// Open a session to `upstream`: build the Streamable HTTP transport
@@ -1710,10 +1710,7 @@ mod tests {
     /// has to reach the gateway's warn line with what actually went wrong.
     #[tokio::test]
     async fn a_failed_connect_names_its_cause() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let upstream = McpUpstream::new(format!("http://{addr}/mcp"));
+        let upstream = McpUpstream::new("http://127.0.0.1:1/mcp");
         let err = RmcpBridge::connect(&upstream)
             .await
             .err()
@@ -1726,11 +1723,8 @@ mod tests {
     /// failing, and the response's event stream failing mid-body.
     #[tokio::test]
     async fn a_failed_request_names_its_cause() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
         let send = || async {
-            rmcp_reqwest::get(format!("http://{addr}/mcp"))
+            rmcp_reqwest::get("http://127.0.0.1:1/mcp")
                 .await
                 .expect_err("nothing listens")
         };
@@ -1986,6 +1980,7 @@ mod tests {
                 client_identity: None,
                 verify: true,
                 post_quantum_key_exchange: false,
+                policy: Default::default(),
             },
             ..Default::default()
         };
@@ -2003,6 +1998,7 @@ mod tests {
                 })),
                 verify: true,
                 post_quantum_key_exchange: false,
+                policy: Default::default(),
             },
             ..Default::default()
         };

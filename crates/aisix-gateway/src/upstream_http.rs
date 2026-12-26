@@ -118,16 +118,16 @@ pub fn caller_chosen_peer_client_builder() -> reqwest::ClientBuilder {
 
 /// Fallible core of [`caller_chosen_peer_client_builder`] accepting explicit
 /// `TlsSettings`. Never falls back to PQC-enabled default TLS when
-/// `tls.post_quantum_key_exchange` is `false`.
+/// `tls` departs from the library's handshake defaults.
 pub fn caller_chosen_peer_client_builder_for(
     tls: &TlsSettings,
 ) -> Result<reqwest::ClientBuilder, String> {
     let mut b = base_client_builder();
-    if !tls.post_quantum_key_exchange {
+    if !tls.uses_library_handshake() {
         // Never send the upstream mTLS client identity to a caller-chosen peer.
         let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
             if let Some(cfg) =
-                &crate::upstream_tls::reqwest_material().classical_caller_chosen_client_config
+                &crate::upstream_tls::reqwest_material().policy_caller_chosen_client_config
             {
                 cfg.clone()
             } else {
@@ -135,7 +135,7 @@ pub fn caller_chosen_peer_client_builder_for(
                     tls,
                     None,
                     tls.verify,
-                    false,
+                    tls.post_quantum_key_exchange,
                     false,
                     vec![b"http/1.1".to_vec()],
                 )?
@@ -145,7 +145,7 @@ pub fn caller_chosen_peer_client_builder_for(
                 tls,
                 None,
                 tls.verify,
-                false,
+                tls.post_quantum_key_exchange,
                 false,
                 vec![b"http/1.1".to_vec()],
             )?
@@ -205,21 +205,21 @@ pub(crate) fn apply_tls(b: reqwest::ClientBuilder, tls: &TlsSettings) -> reqwest
 }
 
 /// Fallible core of [`apply_tls`]. Never falls back to PQC-enabled default TLS
-/// when `tls.post_quantum_key_exchange` is `false`.
+/// when `tls` departs from the library's handshake defaults.
 pub fn apply_tls_checked(
     mut b: reqwest::ClientBuilder,
     tls: &TlsSettings,
 ) -> Result<reqwest::ClientBuilder, String> {
-    if !tls.post_quantum_key_exchange {
+    if !tls.uses_library_handshake() {
         let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
-            if let Some(cfg) = &crate::upstream_tls::reqwest_material().classical_client_config {
+            if let Some(cfg) = &crate::upstream_tls::reqwest_material().policy_client_config {
                 cfg.clone()
             } else {
                 crate::upstream_tls::build_rustls_client_config_for(
                     tls,
                     None,
                     tls.verify,
-                    false,
+                    tls.post_quantum_key_exchange,
                     true,
                     vec![b"http/1.1".to_vec()],
                 )?
@@ -229,7 +229,7 @@ pub fn apply_tls_checked(
                 tls,
                 None,
                 tls.verify,
-                false,
+                tls.post_quantum_key_exchange,
                 true,
                 vec![b"http/1.1".to_vec()],
             )?
@@ -980,11 +980,11 @@ mod tests {
     /// top of a file, and cutting there silently excused everything
     /// below from every scan in this module.
     fn production_half(src: &str) -> &str {
-        const MARKER: &str = "\n#[cfg(test)]\nmod ";
-        match src.find(MARKER) {
-            Some(i) => &src[..i],
-            None => src,
-        }
+        ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+            .iter()
+            .filter_map(|marker| src.find(marker))
+            .min()
+            .map_or(src, |i| &src[..i])
     }
 
     /// The scans above are only worth their runtime if they actually see
@@ -997,6 +997,8 @@ mod tests {
         let production = production_half(src);
         assert!(production.contains("fn f()"), "{production}");
         assert!(!production.contains("fn t()"), "{production}");
+        let shared = "fn f() {}\n#[cfg(test)]\npub(crate) mod tests {\n    fn t() {}\n}\n";
+        assert!(!production_half(shared).contains("fn t()"));
     }
 
     /// On a thread-per-core worker every dispatch runs on that worker's
@@ -1187,19 +1189,12 @@ mod tests {
     /// made AISIX-Cloud#1122 undiagnosable from the logs.
     #[tokio::test]
     async fn real_transport_error_names_the_root_cause() {
-        // Bind an ephemeral loopback port and immediately release it, so the
-        // connect is refused straight away without assuming any fixed port
-        // is free (no timeout, no external network needed).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        drop(listener);
-
         let client = client_builder().build().expect("client builds");
         let err = client
-            .get(format!("http://{addr}/v1/chat/completions"))
+            .get("http://127.0.0.1:1/v1/chat/completions")
             .send()
             .await
-            .expect_err("connect to a closed port must fail");
+            .expect_err("nothing listens on port 1");
 
         let top_level = err.to_string();
         let with_causes = transport_error_message(&err);
@@ -1432,6 +1427,7 @@ mod tests {
             client_identity: None,
             verify: true,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         };
         let err = apply_tls_checked(base_client_builder(), &bad_ca)
             .expect_err("malformed ca_file with PQC disabled must fail closed");
@@ -1450,6 +1446,7 @@ mod tests {
             })),
             verify: true,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         };
         let err = apply_tls_checked(base_client_builder(), &bad_identity)
             .expect_err("malformed client_identity with PQC disabled must fail closed");

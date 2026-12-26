@@ -60,6 +60,14 @@ export async function startAigMock(opts: AigMockOptions = {}): Promise<AigMock> 
         // leave defaults
       }
       requests.push({ action, service, sessionId, chatId, content, raw });
+      // The real service refuses whitespace-only content as a business
+      // error on an HTTP 200.
+      if (content.trim() === "") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ Code: 400, Message: "content is blank", RequestId: "mock-aig-blank" }));
+        return;
+      }
 
       const bare = content.includes(BARE_MASK_MARKER);
       const suggestion = content.includes(RISKY_MARKER)
@@ -89,7 +97,8 @@ export async function startAigMock(opts: AigMockOptions = {}): Promise<AigMock> 
                         Desensitization: content
                           .replaceAll(MASK_MARKER, "[MASKED]")
                           .replaceAll(SESSION_MASK_MARKER, "[MASKED]"),
-                        SensitiveData: [MASK_MARKER],
+                        // Each distinct value once, however often it occurs.
+                        SensitiveData: [MASK_MARKER, SESSION_MASK_MARKER].filter((m) => content.includes(m)),
                       },
                 },
               ],
@@ -121,6 +130,8 @@ export async function startAigMock(opts: AigMockOptions = {}): Promise<AigMock> 
       else answer();
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {

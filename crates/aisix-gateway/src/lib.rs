@@ -43,10 +43,13 @@ pub mod media_fetch;
 pub mod reasoning_envelope;
 pub mod reasoning_state;
 pub mod response_tap;
+#[cfg(feature = "sigv4")]
+pub mod sigv4;
 pub mod sse;
 pub mod sse_observe;
 pub mod ssrf;
 pub mod structured_output;
+pub mod tls_policy;
 pub mod tool_calls;
 pub mod upstream_dial;
 pub mod upstream_headers;
@@ -60,8 +63,8 @@ pub use bridge::{
     in_band_error_reported, parse_retry_after, read_body_capped, response_is_json, truncate_lossy,
     upstream_error_message, upstream_error_within, upstream_status_of_body,
     upstream_status_parsed_from_response, Bridge, BridgeCapability, BridgeContext, BridgeError,
-    ChatChunkStream, NativeMessages, UpstreamErrorBody, UpstreamErrorView, UpstreamWire,
-    MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
+    ChatChunkStream, GeminiAction, NativeMessages, UpstreamErrorBody, UpstreamErrorView,
+    UpstreamWire, MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
 };
 pub use chat::{
     CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,

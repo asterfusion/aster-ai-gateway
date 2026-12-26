@@ -25,11 +25,14 @@
 #![deny(rust_2018_idioms)]
 
 mod a2a;
+mod a2a_output;
+mod answer_finish;
 mod attempt;
 mod attribution;
 mod audio;
 mod auth;
 pub mod background;
+mod batch_lines;
 pub mod budget;
 mod cancel;
 mod chat;
@@ -78,6 +81,7 @@ mod messages;
 mod model_echo;
 mod model_resolve;
 mod models;
+mod nvidia_rerank;
 mod operation;
 mod passthrough_route;
 mod policy_index;
@@ -87,6 +91,7 @@ mod redact;
 mod reject;
 mod render;
 mod request_body_account;
+mod request_file_ids;
 mod request_id;
 mod request_metrics;
 mod rerank;
@@ -109,6 +114,7 @@ mod stream_window;
 #[cfg(test)]
 mod test_log;
 mod token_estimate;
+mod transcript_words;
 mod unsized_audio;
 mod usage_attr;
 /// The `model` metric label for a request that resolved no model. Exported
@@ -174,6 +180,10 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/v1/systemone", post(decisions::systemone))
         .route("/v1/decisions", post(decisions::decisions))
         .route("/v1/responses", post(responses::responses))
+        .route(
+            "/v1/responses/input_tokens",
+            post(count_tokens::input_tokens),
+        )
         .route("/v1/audio/transcriptions", post(audio::transcriptions))
         .route("/v1/audio/translations", post(audio::translations))
         .route("/v1/audio/speech", post(audio::speech))
@@ -418,12 +428,8 @@ fn apply_shared_proxy_layers(
 /// allowlist in sync with the routes registered in `build_router`; any
 /// unrecognized path (including unmatched 404s) maps to `"other"`.
 fn normalize_endpoint_label(path: &str) -> &'static str {
-    if let Some((_, stream)) = gemini::path(path) {
-        return if stream {
-            gemini::STREAM_ENDPOINT
-        } else {
-            gemini::ENDPOINT
-        };
+    if let Some((_, action)) = gemini::path(path) {
+        return gemini::endpoint(action);
     }
     match path {
         "/v1beta/models/*model_action"
@@ -446,6 +452,7 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
         "/v1/systemone" => "/v1/systemone",
         "/v1/decisions" => "/v1/decisions",
         "/v1/responses" => "/v1/responses",
+        "/v1/responses/input_tokens" => "/v1/responses/input_tokens",
         "/v1/audio/transcriptions" => "/v1/audio/transcriptions",
         "/v1/audio/translations" => "/v1/audio/translations",
         "/v1/audio/speech" => "/v1/audio/speech",
@@ -508,7 +515,10 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
 /// Shared by the in-flight gauge and the detailed request families
 /// (`request_metrics`) so the two can't disagree.
 fn inbound_protocol_for_endpoint(endpoint: &str) -> &'static str {
-    if matches!(endpoint, gemini::ENDPOINT | gemini::STREAM_ENDPOINT) {
+    if matches!(
+        endpoint,
+        gemini::ENDPOINT | gemini::STREAM_ENDPOINT | gemini::COUNT_ENDPOINT
+    ) {
         "gemini"
     } else if endpoint == "/v1/messages" || endpoint == "/v1/messages/count_tokens" {
         "anthropic"
@@ -1012,6 +1022,22 @@ impl axum::body::HttpBody for RequestBodyCounter {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+impl Drop for RequestBodyCounter {
+    /// hyper closes an HTTP/1.1 connection whose request body is dropped
+    /// unread, and a client still sending on it may take the failed write as
+    /// fatal and never read the answer. Where the refusal asked for it
+    /// ([`attribution::drain_unread_request_body`]), the rest is read and
+    /// discarded instead, in the bounds of [`drain_body`], and not counted:
+    /// the gateway holds none of it.
+    fn drop(&mut self) {
+        if self.cell.drains_unread_request_body()
+            && !axum::body::HttpBody::is_end_stream(&self.inner)
+        {
+            tokio::spawn(drain_body(std::mem::take(&mut self.inner)));
+        }
     }
 }
 
@@ -1851,12 +1877,9 @@ mod tests {
 
     /// Seed an env-scope keyword guardrail into a live snapshot handle.
     ///
-    /// Uses `handle.rcu()` to atomically replace the snapshot and bump the
-    /// version counter. `LiveGuardrailIndex` compares versions on every
-    /// `resolve()` call; without the bump it would return a stale (empty)
-    /// index regardless of when this helper is called relative to
-    /// `build_state`. With the bump the index rebuilds on the next request,
-    /// making the call-order invariant.
+    /// Publishes through `handle.rcu()`, which rebuilds the guardrail index of
+    /// a state already built on this handle, so it may be called before or
+    /// after `build_state`.
     ///
     /// `guardrail_json` must be a valid inline `Guardrail` JSON payload
     /// (same wire shape as `/aisix/<env>/guardrails/<uuid>`).
@@ -9189,14 +9212,8 @@ data: [DONE]\n\n";
 
     /// Same contract, but with an output guardrail attached — the shape that
     /// puts an awaiting end-of-stream scan between the upstream's last chunk
-    /// and `[DONE]`. `reached_end` must be set before that scan, so pin the
-    /// outcome with one configured.
-    ///
-    /// This fixes the placement contract; it cannot reproduce the race
-    /// itself. A keyword guardrail scans locally, so its await completes
-    /// immediately and a consumer cannot realistically be dropped inside it.
-    /// The actual protection is that all five stream paths mark the flag at
-    /// upstream EOF, ahead of any scan.
+    /// and `[DONE]`, and holds the answer back until it passes. A caller that
+    /// leaves during that scan is covered by `stream-end-check-disconnect-e2e`.
     #[tokio::test]
     async fn streaming_chat_with_output_guardrail_reports_200_when_fully_consumed() {
         use aisix_obs::UsageSink;
