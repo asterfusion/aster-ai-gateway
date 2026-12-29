@@ -414,11 +414,11 @@ ensure_template() {
 canonical_dir() {
   local p=$1
   if [[ -d "$p" ]]; then
-    (cd "$p" && pwd)
+    (cd "$p" && pwd -P)
   elif [[ "$p" = /* ]]; then
     printf '%s\n' "$p"
   else
-    printf '%s\n' "$(pwd)/$p"
+    printf '%s\n' "$(pwd -P)/$p"
   fi
 }
 
@@ -786,7 +786,7 @@ validate_resources() {
       --entrypoint /usr/local/bin/aisix \
       "$image" validate --resources /etc/aisix/resources.yaml; then
     echo "install_from_docker.sh: aisix validate --resources failed." >&2
-    echo "If this image is older than the checkout template, pass --config-template" >&2
+    echo "If this image is older than the embedded default config, pass --config-template" >&2
     echo "with a file that matches the image, or pick an image that matches the template." >&2
     return 1
   fi
@@ -861,7 +861,7 @@ self_check() {
     if (( now >= deadline )); then
       show_logs
       echo "install_from_docker.sh: timed out waiting for /livez, /readyz and /metrics to return 200" >&2
-      echo "If the container exited on config load, the checkout template may contain keys this image rejects." >&2
+      echo "If the container exited on config load, the embedded default config or --config-template file may contain keys this image rejects." >&2
       echo "Pass --config-template with a file that matches the image." >&2
       return 1
     fi
@@ -930,11 +930,24 @@ read_min_drain_secs() {
   local cfg=$1 val="" env_val=""
   if [[ -f "$cfg" ]]; then
     val="$(awk '
-      $0 ~ /^shutdown:[[:space:]]*$/ { in_s=1; next }
-      in_s && $0 ~ /^[A-Za-z0-9_]+:/ { in_s=0 }
-      in_s && $0 ~ /^  min_drain_secs:[[:space:]]*/ {
-        gsub(/[^0-9]/, "", $2)
-        print $2
+      $0 ~ /^shutdown:[[:space:]]*\{/ {
+        if (match($0, /min_drain_secs:[[:space:]]*[0-9]+/)) {
+          s = substr($0, RSTART, RLENGTH)
+          gsub(/[^0-9]/, "", s)
+          print s
+          exit
+        }
+        print "unparsed"
+        exit
+      }
+      $0 ~ /^shutdown:[[:space:]]*($|#)/ { in_s=1; next }
+      in_s && $0 ~ /^[^[:space:]#]/ { in_s=0 }
+      in_s && $0 ~ /^[[:space:]]+min_drain_secs:[[:space:]]*/ {
+        line=$0
+        sub(/^[^:]*:[[:space:]]*/, "", line)
+        sub(/[[:space:]]+#.*$/, "", line)
+        gsub(/["'\''[:space:]]/, "", line)
+        print line
         exit
       }
     ' "$cfg")"
@@ -947,6 +960,8 @@ read_min_drain_secs() {
     printf '%s\n' "$env_val"
   elif [[ "$val" =~ ^[0-9]+$ ]]; then
     printf '%s\n' "$val"
+  elif [[ -n "$val" ]]; then
+    die "could not parse shutdown.min_drain_secs from $cfg"
   else
     printf '30\n'
   fi
@@ -1127,7 +1142,6 @@ do_upgrade() {
   preserve_upgrade_runtime
   check_cpuset
   capture_stop_timeout
-  secure_resources_files
   old_image="$(container_image)"
   # Record the image ID before a moving tag such as latest is pulled again.
   old_image_id="$(docker inspect -f '{{.Image}}' "$NAME")"
@@ -1141,6 +1155,8 @@ do_upgrade() {
   print_image_identity "$IMAGE" "image"
   echo "upgrading $NAME from $old_image ($old_image_id) to $IMAGE ($(image_id "$IMAGE"))"
   validate_resources "$IMAGE"
+  # Tighten modes only after the pull succeeded, so a failed pull leaves files untouched.
+  secure_resources_files
 
   park_existing_container
   ROLLBACK_ARMED=1
