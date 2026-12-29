@@ -76,9 +76,16 @@ PREV_NAME=""
 ROLLBACK_ARMED=0
 BACKUP_STAMP=""
 TMPFILES=()
+NEW_PRIVATE_TMP=""
+CPUSET_SET=0
+LOG_MAX_SIZE_SET=0
+LOG_MAX_FILE_SET=0
+[[ -n "${AISIX_CPUSET+x}" ]] && CPUSET_SET=1
+[[ -n "${AISIX_LOG_MAX_SIZE+x}" ]] && LOG_MAX_SIZE_SET=1
+[[ -n "${AISIX_LOG_MAX_FILE+x}" ]] && LOG_MAX_FILE_SET=1
 
 usage() {
-  sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -94,12 +101,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mktemp_private() {
-  local f
-  f="$(mktemp)"
-  chmod 600 "$f"
-  TMPFILES+=("$f")
-  printf '%s\n' "$f"
+new_private_tmp() {
+  NEW_PRIVATE_TMP="$(mktemp)"
+  chmod 600 "$NEW_PRIVATE_TMP"
+  TMPFILES+=("$NEW_PRIVATE_TMP")
 }
 
 need_cmd() {
@@ -179,8 +184,9 @@ http_code() {
 }
 
 http_code_with_admin_key() {
-  local url=$1 keyfile=$2 hdr
-  hdr="$(mktemp_private)"
+  local url=$1 keyfile=$2 hdr code
+  new_private_tmp
+  hdr="$NEW_PRIVATE_TMP"
   # Header file keeps the key off curl's command line. printf is a builtin,
   # so the key is not an argv of an external process either.
   {
@@ -188,8 +194,10 @@ http_code_with_admin_key() {
     admin_key_from_file "$keyfile"
     printf '\n'
   } >"$hdr"
-  curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 \
-    -H @"$hdr" "$url" 2>/dev/null || printf '000'
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 \
+    -H @"$hdr" "$url" 2>/dev/null || printf '000')"
+  rm -f "$hdr"
+  printf '%s' "$code"
 }
 
 admin_key_from_file() {
@@ -239,12 +247,12 @@ parse_args() {
       --admin-addr=*) ADMIN_ADDR="${1#*=}"; shift ;;
       --metrics-addr) METRICS_ADDR="${2:-}"; shift 2 ;;
       --metrics-addr=*) METRICS_ADDR="${1#*=}"; shift ;;
-      --cpuset) CPUSET="${2-}"; shift 2 ;;
-      --cpuset=*) CPUSET="${1#*=}"; shift ;;
-      --log-max-size) LOG_MAX_SIZE="${2:-}"; shift 2 ;;
-      --log-max-size=*) LOG_MAX_SIZE="${1#*=}"; shift ;;
-      --log-max-file) LOG_MAX_FILE="${2:-}"; shift 2 ;;
-      --log-max-file=*) LOG_MAX_FILE="${1#*=}"; shift ;;
+      --cpuset) CPUSET="${2-}"; CPUSET_SET=1; shift 2 ;;
+      --cpuset=*) CPUSET="${1#*=}"; CPUSET_SET=1; shift ;;
+      --log-max-size) LOG_MAX_SIZE="${2:-}"; LOG_MAX_SIZE_SET=1; shift 2 ;;
+      --log-max-size=*) LOG_MAX_SIZE="${1#*=}"; LOG_MAX_SIZE_SET=1; shift ;;
+      --log-max-file) LOG_MAX_FILE="${2:-}"; LOG_MAX_FILE_SET=1; shift 2 ;;
+      --log-max-file=*) LOG_MAX_FILE="${1#*=}"; LOG_MAX_FILE_SET=1; shift ;;
       --log-level) LOG_LEVEL="${2:-}"; shift 2 ;;
       --log-level=*) LOG_LEVEL="${1#*=}"; shift ;;
       --config-template) CONFIG_TEMPLATE="${2:-}"; shift 2 ;;
@@ -441,7 +449,8 @@ ensure_resources() {
 
 generate_config() {
   local src=$1 dest=$2 tmp
-  tmp="$(mktemp_private)"
+  new_private_tmp
+  tmp="$NEW_PRIVATE_TMP"
   awk -v proxy_addr="$PROXY_ADDR" \
       -v admin_addr="$ADMIN_ADDR" \
       -v metrics_addr="$METRICS_ADDR" \
@@ -531,6 +540,22 @@ generate_config() {
   mv "$tmp" "$dest"
   chown 10001:999 "$dest"
   chmod 644 "$dest"
+}
+
+preserve_upgrade_runtime() {
+  local old_cpuset old_size old_file
+  old_cpuset="$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$NAME")"
+  old_size="$(docker inspect -f '{{index .HostConfig.LogConfig.Config "max-size"}}' "$NAME")"
+  old_file="$(docker inspect -f '{{index .HostConfig.LogConfig.Config "max-file"}}' "$NAME")"
+  if [[ "$CPUSET_SET" -eq 0 ]]; then
+    CPUSET="$old_cpuset"
+  fi
+  if [[ "$LOG_MAX_SIZE_SET" -eq 0 && -n "$old_size" ]]; then
+    LOG_MAX_SIZE="$old_size"
+  fi
+  if [[ "$LOG_MAX_FILE_SET" -eq 0 && -n "$old_file" ]]; then
+    LOG_MAX_FILE="$old_file"
+  fi
 }
 
 validate_resources() {
@@ -692,6 +717,11 @@ restore_parked_container() {
   if [[ -n "$PREV_NAME" ]] && docker inspect "$PREV_NAME" >/dev/null 2>&1; then
     docker rename "$PREV_NAME" "$NAME"
     docker start "$NAME" >/dev/null
+    # The replacement may have been started with a different --proxy-addr.
+    # Probe the restored container's own listen address from the restored config.
+    if [[ -f "${BASE_DIR}/config.yaml" ]]; then
+      read_runtime_addrs_from_config
+    fi
     if wait_until_live; then
       echo "restored previous container $NAME" >&2
     else
@@ -794,6 +824,7 @@ do_upgrade() {
 
   BASE_DIR="$(cd "$BASE_DIR" && pwd)"
   read_runtime_addrs_from_config
+  preserve_upgrade_runtime
   old_image="$(container_image)"
 
   load_or_pull_image
