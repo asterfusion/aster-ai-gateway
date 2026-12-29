@@ -931,7 +931,7 @@ read_min_drain_secs() {
   if [[ -f "$cfg" ]]; then
     val="$(awk '
       $0 ~ /^shutdown:[[:space:]]*\{/ {
-        if (match($0, /min_drain_secs:[[:space:]]*[0-9]+/)) {
+        if (match($0, /min_drain_secs:[[:space:]]*"?[0-9]+"?/)) {
           s = substr($0, RSTART, RLENGTH)
           gsub(/[^0-9]/, "", s)
           print s
