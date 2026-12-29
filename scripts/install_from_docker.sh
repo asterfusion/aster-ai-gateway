@@ -15,8 +15,11 @@
 #
 # Options (flag wins over the environment variable):
 #   --image REF              AISIX_IMAGE
-#                            default: ghcr.io/asterfusion/aster-ai-gateway:1.15.0
+#                            default: ghcr.io/asterfusion/aster-ai-gateway:latest
+#                            Pin a release with --image, for example
+#                            ghcr.io/asterfusion/aster-ai-gateway:1.15.0
 #   --image-tar FILE         AISIX_IMAGE_TAR     offline `docker load` archive
+#                            Without --image, the loaded image is the one run.
 #   --name NAME              AISIX_CONTAINER_NAME  default: aster-ai-gateway
 #   --base-dir DIR           AISIX_BASE_DIR      default: /root/aisix
 #                            mounted at /etc/aisix:rw
@@ -37,9 +40,11 @@
 #   --help
 #
 # The default template is the checkout's config.example.yaml. The image does
-# not contain that file. A later template may use keys the pinned 1.15.0
-# image rejects; validation or boot then fails with the gateway's own error.
-# Pass --config-template with a file that matches the image when that happens.
+# not contain that file. The default image tag is latest, which moves. A
+# checkout template can be newer than the image that tag currently resolves
+# to; validation or boot then fails with the gateway's own error. Pass
+# --image to pin a release, or --config-template with a file that matches
+# the image.
 #
 # File-mode notes:
 #   etcd and resources_file are mutually exclusive, so the generated config
@@ -52,8 +57,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 DEFAULT_TEMPLATE="${SCRIPT_DIR}/../config.example.yaml"
 
-IMAGE="${AISIX_IMAGE:-ghcr.io/asterfusion/aster-ai-gateway:1.15.0}"
+IMAGE="${AISIX_IMAGE:-ghcr.io/asterfusion/aster-ai-gateway:latest}"
 IMAGE_TAR="${AISIX_IMAGE_TAR:-}"
+IMAGE_EXPLICIT=0
+[[ -n "${AISIX_IMAGE+x}" ]] && IMAGE_EXPLICIT=1
 NAME="${AISIX_CONTAINER_NAME:-aster-ai-gateway}"
 BASE_DIR="${AISIX_BASE_DIR:-/root/aisix}"
 PROXY_ADDR="${AISIX_PROXY_ADDR:-0.0.0.0:8090}"
@@ -74,6 +81,7 @@ ACTION=install
 SELF_CHECK_SECS=45
 PREV_NAME=""
 ROLLBACK_ARMED=0
+FRESH_ROLLBACK=0
 BACKUP_STAMP=""
 TMPFILES=()
 NEW_PRIVATE_TMP=""
@@ -85,7 +93,7 @@ LOG_MAX_FILE_SET=0
 [[ -n "${AISIX_LOG_MAX_FILE+x}" ]] && LOG_MAX_FILE_SET=1
 
 usage() {
-  sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -178,9 +186,20 @@ PY
   timeout 1 bash -c "echo >/dev/tcp/${host}/${port}" >/dev/null 2>&1
 }
 
+normalize_http_code() {
+  local code=$1
+  if [[ "$code" =~ ^[0-9]{3}$ ]]; then
+    printf '%s' "$code"
+  else
+    printf '000'
+  fi
+}
+
 http_code() {
-  local url=$1
-  curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || printf '000'
+  local url=$1 code
+  # curl -w already prints 000 when the connection fails; do not append another.
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || true)"
+  normalize_http_code "$code"
 }
 
 http_code_with_admin_key() {
@@ -195,9 +214,9 @@ http_code_with_admin_key() {
     printf '\n'
   } >"$hdr"
   code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 \
-    -H @"$hdr" "$url" 2>/dev/null || printf '000')"
+    -H @"$hdr" "$url" 2>/dev/null || true)"
   rm -f "$hdr"
-  printf '%s' "$code"
+  normalize_http_code "$code"
 }
 
 admin_key_from_file() {
@@ -233,8 +252,8 @@ show_logs() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --image) IMAGE="${2:-}"; shift 2 ;;
-      --image=*) IMAGE="${1#*=}"; shift ;;
+      --image) IMAGE="${2:-}"; IMAGE_EXPLICIT=1; shift 2 ;;
+      --image=*) IMAGE="${1#*=}"; IMAGE_EXPLICIT=1; shift ;;
       --image-tar) IMAGE_TAR="${2:-}"; shift 2 ;;
       --image-tar=*) IMAGE_TAR="${1#*=}"; shift ;;
       --name) NAME="${2:-}"; shift 2 ;;
@@ -347,18 +366,59 @@ repository checkout, or pass --config-template FILE."
   die "config template not found: $CONFIG_TEMPLATE"
 }
 
+image_id() {
+  docker image inspect -f '{{.Id}}' "$1"
+}
+
+image_version() {
+  docker run --rm --entrypoint /usr/local/bin/aisix "$1" --version
+}
+
+print_image_identity() {
+  local ref=$1 label=${2:-image} version digest
+  if ! version="$(image_version "$ref" 2>/dev/null)"; then
+    die "image $ref does not look like an AISIX gateway image (aisix --version failed)"
+  fi
+  digest="$(image_id "$ref")"
+  echo "${label}: $ref"
+  echo "version: $version"
+  echo "digest:  $digest"
+  if docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" | grep -q .; then
+    docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" | sed '/^$/d' | sed 's/^/repo digest: /'
+  fi
+  echo "arch:    $(docker image inspect -f '{{.Architecture}}' "$ref")"
+}
+
 load_or_pull_image() {
+  local load_out loaded=() line
   if [[ -n "$IMAGE_TAR" ]]; then
     [[ -f "$IMAGE_TAR" ]] || die "image tar not found: $IMAGE_TAR"
     echo "loading image from $IMAGE_TAR"
-    docker load -i "$IMAGE_TAR" >/dev/null
-  elif docker image inspect "$IMAGE" >/dev/null 2>&1 && [[ "$IMAGE" != */* ]]; then
-    echo "using local image $IMAGE"
+    load_out="$(docker load -i "$IMAGE_TAR")"
+    printf '%s\n' "$load_out"
+    while IFS= read -r line; do
+      case "$line" in
+        "Loaded image: "*) loaded+=("${line#Loaded image: }") ;;
+        "Loaded image ID: "*) loaded+=("${line#Loaded image ID: }") ;;
+      esac
+    done <<<"$load_out"
+    if [[ "$IMAGE_EXPLICIT" -eq 0 ]]; then
+      if [[ "${#loaded[@]}" -eq 1 ]]; then
+        IMAGE="${loaded[0]}"
+        echo "using loaded image $IMAGE"
+      elif [[ "${#loaded[@]}" -eq 0 ]]; then
+        die "docker load did not report a loaded image; pass --image with the loaded tag"
+      else
+        die "docker load reported more than one image (${loaded[*]}); pass --image with the one to run"
+      fi
+    fi
   else
     echo "pulling $IMAGE"
     if ! docker pull "$IMAGE"; then
       if docker image inspect "$IMAGE" >/dev/null 2>&1; then
-        echo "pull failed; using the local copy of $IMAGE" >&2
+        echo "pull of $IMAGE failed; using the local copy instead" >&2
+        echo "local version: $(image_version "$IMAGE" 2>/dev/null || echo unknown)" >&2
+        echo "local digest:  $(image_id "$IMAGE")" >&2
       else
         die "failed to pull $IMAGE"
       fi
@@ -372,21 +432,6 @@ check_image_arch() {
   img_arch="$(docker image inspect -f '{{.Architecture}}' "$IMAGE")"
   host="$(host_arch)"
   [[ "$img_arch" = "$host" ]] || die "image architecture $img_arch does not match host $host"
-}
-
-print_image_identity() {
-  local version digest
-  if ! version="$(docker run --rm --entrypoint /usr/local/bin/aisix "$IMAGE" --version 2>/dev/null)"; then
-    die "image $IMAGE does not look like an AISIX gateway image (aisix --version failed)"
-  fi
-  digest="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
-  echo "image:   $IMAGE"
-  echo "version: $version"
-  echo "digest:  $digest"
-  if docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" | grep -q .; then
-    docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" | sed '/^$/d' | sed 's/^/repo digest: /'
-  fi
-  echo "arch:    $(docker image inspect -f '{{.Architecture}}' "$IMAGE")"
 }
 
 prepare_base_dir() {
@@ -412,10 +457,40 @@ restore_backups() {
   [[ -n "$BACKUP_STAMP" ]] || return 0
   if [[ -f "${BASE_DIR}/config.yaml.bak.${BACKUP_STAMP}" ]]; then
     cp -a "${BASE_DIR}/config.yaml.bak.${BACKUP_STAMP}" "${BASE_DIR}/config.yaml"
+  elif [[ -f "${BASE_DIR}/config.yaml" ]]; then
+    # Fresh install created this file; a failed install must not leave it behind
+    # for another gateway that shares the directory.
+    rm -f "${BASE_DIR}/config.yaml"
   fi
   if [[ -f "${BASE_DIR}/resources.yaml.bak.${BACKUP_STAMP}" ]]; then
     cp -a "${BASE_DIR}/resources.yaml.bak.${BACKUP_STAMP}" "${BASE_DIR}/resources.yaml"
   fi
+}
+
+resolve_existing_base_dir() {
+  if [[ -d "$BASE_DIR" ]]; then
+    BASE_DIR="$(cd "$BASE_DIR" && pwd)"
+  elif [[ "$BASE_DIR" != /* ]]; then
+    BASE_DIR="$(pwd)/${BASE_DIR}"
+  fi
+}
+
+refuse_if_base_dir_mounted_elsewhere() {
+  local id name src dest
+  [[ -d "$BASE_DIR" ]] || return 0
+  while read -r id name; do
+    [[ -n "$id" ]] || continue
+    [[ "$name" = "$NAME" || "$name" = "${NAME}-aisix-prev" ]] && continue
+    while read -r src dest; do
+      [[ -n "$src" ]] || continue
+      if [[ -d "$src" ]]; then
+        src="$(cd "$src" && pwd)"
+      fi
+      if [[ "$src" = "$BASE_DIR" ]]; then
+        die "base dir $BASE_DIR is already mounted by container $name; refusing to rewrite its configuration"
+      fi
+    done < <(docker inspect -f '{{range .Mounts}}{{.Source}} {{.Destination}}{{println .}}{{end}}' "$id")
+  done < <(docker ps -a --format '{{.ID}} {{.Names}}')
 }
 
 ensure_admin_env() {
@@ -743,6 +818,10 @@ rollback_on_failure() {
     echo "replacement failed; rolling back" >&2
     restore_backups
     restore_parked_container
+  elif [[ "$FRESH_ROLLBACK" -eq 1 ]]; then
+    echo "fresh install failed; restoring previous configuration" >&2
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    restore_backups
   fi
   cleanup
   return "$rc"
@@ -761,17 +840,32 @@ do_install() {
     replacing=1
   fi
 
+  resolve_existing_base_dir
+  refuse_if_base_dir_mounted_elsewhere
+  # A fresh install must notice a port conflict before it rewrites a base dir
+  # that another gateway may already be using. --force skips this check because
+  # the container being replaced still holds those ports.
+  if [[ "$replacing" -eq 0 ]]; then
+    check_ports
+  fi
+
   load_or_pull_image
   check_image_arch
-  print_image_identity
+  print_image_identity "$IMAGE"
 
   prepare_base_dir
   backup_existing_files
+  if [[ "$replacing" -eq 0 ]]; then
+    FRESH_ROLLBACK=1
+    trap rollback_on_failure EXIT
+  fi
   ensure_admin_env
   ensure_resources
   generate_config "$CONFIG_TEMPLATE" "${BASE_DIR}/config.yaml"
   if ! validate_resources "$IMAGE"; then
     restore_backups
+    FRESH_ROLLBACK=0
+    trap cleanup EXIT
     exit 1
   fi
 
@@ -791,6 +885,9 @@ do_install() {
       trap cleanup EXIT
     else
       docker rm -f "$NAME" >/dev/null 2>&1 || true
+      restore_backups
+      FRESH_ROLLBACK=0
+      trap cleanup EXIT
     fi
     die "failed to start container $NAME"
   fi
@@ -803,18 +900,22 @@ do_install() {
       trap cleanup EXIT
     else
       docker rm -f "$NAME" >/dev/null 2>&1 || true
+      restore_backups
+      FRESH_ROLLBACK=0
+      trap cleanup EXIT
     fi
     exit 1
   fi
 
   ROLLBACK_ARMED=0
+  FRESH_ROLLBACK=0
   trap cleanup EXIT
   drop_parked_container
   print_summary
 }
 
 do_upgrade() {
-  local old_image
+  local old_image old_image_id
   preflight_root_docker
   container_exists || die "container $NAME does not exist; install first"
   [[ -f "${BASE_DIR}/config.yaml" ]] || die "config.yaml not found in $BASE_DIR; cannot upgrade"
@@ -826,11 +927,17 @@ do_upgrade() {
   preserve_upgrade_runtime
   check_cpuset
   old_image="$(container_image)"
+  # Record the image ID before a moving tag such as latest is pulled again.
+  old_image_id="$(docker inspect -f '{{.Image}}' "$NAME")"
+
+  echo "current image:"
+  print_image_identity "$old_image_id" "image"
 
   load_or_pull_image
   check_image_arch
-  print_image_identity
-  echo "upgrading $NAME from $old_image to $IMAGE"
+  echo "upgrade image:"
+  print_image_identity "$IMAGE" "image"
+  echo "upgrading $NAME from $old_image ($old_image_id) to $IMAGE ($(image_id "$IMAGE"))"
   validate_resources "$IMAGE"
 
   park_existing_container
@@ -838,22 +945,22 @@ do_upgrade() {
   trap rollback_on_failure EXIT
 
   if ! run_container "$IMAGE"; then
-    echo "new image failed to start; rolling back to $old_image" >&2
+    echo "new image failed to start; rolling back to $old_image_id" >&2
     restore_parked_container
     PREV_NAME=""
     ROLLBACK_ARMED=0
     trap cleanup EXIT
     show_logs
-    die "upgrade failed; restored $old_image"
+    die "upgrade failed; restored $old_image_id"
   fi
 
   if ! self_check; then
-    echo "new image failed health checks; rolling back to $old_image" >&2
+    echo "new image failed health checks; rolling back to $old_image_id" >&2
     restore_parked_container
     PREV_NAME=""
     ROLLBACK_ARMED=0
     trap cleanup EXIT
-    die "upgrade failed; restored $old_image"
+    die "upgrade failed; restored $old_image_id"
   fi
 
   ROLLBACK_ARMED=0
