@@ -816,7 +816,6 @@ do_install() {
 do_upgrade() {
   local old_image
   preflight_root_docker
-  check_cpuset
   container_exists || die "container $NAME does not exist; install first"
   [[ -f "${BASE_DIR}/config.yaml" ]] || die "config.yaml not found in $BASE_DIR; cannot upgrade"
   [[ -f "${BASE_DIR}/admin.env" ]] || die "admin.env not found in $BASE_DIR; cannot upgrade"
@@ -825,6 +824,7 @@ do_upgrade() {
   BASE_DIR="$(cd "$BASE_DIR" && pwd)"
   read_runtime_addrs_from_config
   preserve_upgrade_runtime
+  check_cpuset
   old_image="$(container_image)"
 
   load_or_pull_image
