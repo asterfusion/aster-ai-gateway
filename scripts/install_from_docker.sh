@@ -27,7 +27,9 @@
 #                            When this is omitted and a container of the
 #                            same name exists, --force, --upgrade, --status
 #                            and --uninstall use the host directory that
-#                            container mounts at /etc/aisix.
+#                            container mounts at /etc/aisix. An explicit
+#                            path that differs from that mount is refused
+#                            before anything is changed.
 #   --proxy-addr ADDR        AISIX_PROXY_ADDR    default: 0.0.0.0:8090
 #   --admin-addr ADDR        AISIX_ADMIN_ADDR    default: 127.0.0.1:3001
 #   --no-admin               AISIX_NO_ADMIN=1    set admin.enabled: false
