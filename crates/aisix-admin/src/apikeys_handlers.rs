@@ -1,5 +1,4 @@
-//! Handlers for `/admin/v1/api_keys` (and the former `apikeys`
-//! spelling — same handlers).
+//! Handlers for `/admin/v1/api_keys`.
 //!
 //! Responses project through [`PublicApiKey`]: an explicit read-safe
 //! allowlist of fields, so a field newly added to `ApiKey` never leaks

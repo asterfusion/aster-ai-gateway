@@ -9,8 +9,7 @@
 //! lives on the dedicated metrics listener (see [`metrics_router`]),
 //! identical in standalone and managed mode.
 //!
-//! Admin-key protected routes (`api_keys` is also served at the former
-//! `apikeys` spelling). Standalone file mode accepts writes for
+//! Admin-key protected routes. Standalone file mode accepts writes for
 //! `provider_keys`, `models`, `teams`, `api_keys`, and
 //! `rate_limit_policies`; etcd mode answers writes with 409.
 //! - `GET/POST /admin/v1/models`, `GET/PUT/DELETE /admin/v1/models/:id`
@@ -137,9 +136,8 @@ pub fn build_router(state: AdminState) -> Router {
             "/admin/v1/models/status",
             get(models_status_handler::get_models_status),
         )
-        // Caller API keys are served at the canonical `api_keys` path —
-        // the resource's configuration key — and at the former `apikeys`
-        // spelling. Same handlers; existing callers keep working.
+        // Caller API keys are served at the canonical `api_keys` path,
+        // which matches the resource's configuration key.
         .route(
             "/admin/v1/api_keys",
             get(apikeys_handlers::list_apikeys).post(apikeys_handlers::create_apikey),
@@ -152,20 +150,6 @@ pub fn build_router(state: AdminState) -> Router {
         )
         .route(
             "/admin/v1/api_keys/:id/rotate",
-            post(apikeys_handlers::rotate_apikey),
-        )
-        .route(
-            "/admin/v1/apikeys",
-            get(apikeys_handlers::list_apikeys).post(apikeys_handlers::create_apikey),
-        )
-        .route(
-            "/admin/v1/apikeys/:id",
-            get(apikeys_handlers::get_apikey)
-                .put(apikeys_handlers::update_apikey)
-                .delete(apikeys_handlers::delete_apikey),
-        )
-        .route(
-            "/admin/v1/apikeys/:id/rotate",
             post(apikeys_handlers::rotate_apikey),
         )
         .route(
@@ -1416,12 +1400,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
-    // Caller API keys are served at both the canonical `/admin/v1/api_keys`
-    // path and the former `/admin/v1/apikeys` spelling — same handlers,
-    // same store. Pin that a resource written through one path is fully
-    // addressable through the other.
+    // Caller API keys are served at `/admin/v1/api_keys`. Pin the
+    // resource projection returned by the item and list endpoints.
     #[tokio::test]
-    async fn api_keys_former_spelling_serves_the_same_resources() {
+    async fn api_keys_get_and_list_serve_the_full_projection() {
         let (state, store) = build_seedable_state();
         let mut payload = apikey_payload("sk-canonical", &["my-model"]);
         // Non-default optional fields, so the PublicApiKey projection is
@@ -1439,44 +1421,78 @@ mod tests {
             .await
             .unwrap();
 
-        // The same entry is readable through both spellings, with the
-        // full projection intact.
-        for base in ["/admin/v1/api_keys", "/admin/v1/apikeys"] {
-            let app = build_router(state.clone());
-            let resp = run(app, auth_req("GET", &format!("{base}/k-1"), None)).await;
-            assert_eq!(resp.status(), StatusCode::OK, "GET {base}/k-1");
-            let v = body_json(resp).await;
-            assert_eq!(v["id"], "k-1", "{base}");
-            assert_eq!(v["value"]["key_hash"], expected_hash.as_str(), "{base}");
-            assert_eq!(v["value"]["allowed_models"], json!(["my-model"]), "{base}");
-            assert_eq!(
-                v["value"]["mcp_access"],
-                json!({"allow": ["github__create_issue"]}),
-                "{base}"
-            );
-            assert_eq!(
-                v["value"]["allowed_agents"],
-                json!(["invoice-agent"]),
-                "{base}"
-            );
-            assert_eq!(v["value"]["rate_limit"]["rpm"], 60, "{base}");
-            assert_eq!(v["value"]["disabled"], true, "{base}");
-            assert_eq!(v["value"]["expires_at"], "2099-01-01T00:00:00Z", "{base}");
+        // Both the item and list endpoints return the full projection.
+        let base = "/admin/v1/api_keys";
+        let app = build_router(state.clone());
+        let resp = run(app, auth_req("GET", &format!("{base}/k-1"), None)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "GET {base}/k-1");
+        let v = body_json(resp).await;
+        assert_eq!(v["id"], "k-1", "{base}");
+        assert_eq!(v["value"]["key_hash"], expected_hash.as_str(), "{base}");
+        assert_eq!(v["value"]["allowed_models"], json!(["my-model"]), "{base}");
+        assert_eq!(
+            v["value"]["mcp_access"],
+            json!({"allow": ["github__create_issue"]}),
+            "{base}"
+        );
+        assert_eq!(
+            v["value"]["allowed_agents"],
+            json!(["invoice-agent"]),
+            "{base}"
+        );
+        assert_eq!(v["value"]["rate_limit"]["rpm"], 60, "{base}");
+        assert_eq!(v["value"]["disabled"], true, "{base}");
+        assert_eq!(v["value"]["expires_at"], "2099-01-01T00:00:00Z", "{base}");
 
-            let app = build_router(state.clone());
-            let resp = run(app, auth_req("GET", base, None)).await;
-            assert_eq!(resp.status(), StatusCode::OK, "GET {base}");
-            let v = body_json(resp).await;
-            let arr = v.as_array().unwrap();
-            assert_eq!(arr.len(), 1, "{base}");
-            // The list entry carries the same projection, not a thinner one.
-            assert_eq!(
-                arr[0]["value"]["key_hash"],
-                expected_hash.as_str(),
-                "{base}"
-            );
-            assert_eq!(arr[0]["value"]["disabled"], true, "{base}");
+        let app = build_router(state.clone());
+        let resp = run(app, auth_req("GET", base, None)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "GET {base}");
+        let v = body_json(resp).await;
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "{base}");
+        // The list entry carries the same projection, not a thinner one.
+        assert_eq!(
+            arr[0]["value"]["key_hash"],
+            expected_hash.as_str(),
+            "{base}"
+        );
+        assert_eq!(arr[0]["value"]["disabled"], true, "{base}");
+    }
+
+    #[tokio::test]
+    async fn api_keys_former_spelling_returns_404() {
+        let (state, store) = build_seedable_state();
+        let key: aisix_core::ApiKey =
+            serde_json::from_value(apikey_payload("sk-canonical", &["my-model"])).unwrap();
+        store
+            .put_apikey(aisix_core::ResourceEntry::new("k-1", key, 1))
+            .await
+            .unwrap();
+        let app = build_router(state);
+
+        let resp = run(app.clone(), auth_req("GET", "/admin/v1/api_keys/k-1", None)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let before = body_json(resp).await;
+
+        for (method, path) in [
+            ("GET", "/admin/v1/apikeys"),
+            ("POST", "/admin/v1/apikeys"),
+            ("GET", "/admin/v1/apikeys/k-1"),
+            ("PUT", "/admin/v1/apikeys/k-1"),
+            ("DELETE", "/admin/v1/apikeys/k-1"),
+            ("POST", "/admin/v1/apikeys/k-1/rotate"),
+        ] {
+            let body = match method {
+                "POST" | "PUT" => Some(json!({"display_name": "changed", "allowed_models": ["*"]})),
+                _ => None,
+            };
+            let resp = run(app.clone(), auth_req(method, path, body)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
         }
+
+        let resp = run(app.clone(), auth_req("GET", "/admin/v1/api_keys", None)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await, json!([before]));
     }
 
     #[tokio::test]

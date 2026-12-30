@@ -291,12 +291,11 @@ async fn apikeys_round_trip_through_real_etcd() {
         return;
     };
     let key_hash = aisix_core::ApiKey::hash_bearer("sk-it-bearer");
-    // Canonical kind is `api_keys`; the former `apikeys` route spelling
-    // reads the same store.
+    // Canonical kind is `api_keys`; `/admin/v1/api_keys` reads that store.
     direct_write_read_round_trip(
         &url,
         "api_keys",
-        "/admin/v1/apikeys",
+        "/admin/v1/api_keys",
         "k-it-1",
         json!({
             "key_hash": key_hash,
