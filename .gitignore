@@ -47,3 +47,6 @@ coverage/
 # Binaries staged for the container image (scripts/build-image-binary.sh)
 /bin
 /target-pgo-data
+
+# Default data directory of scripts/install_from_docker.sh
+/scripts/aisix/

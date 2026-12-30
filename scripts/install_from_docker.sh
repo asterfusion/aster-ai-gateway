@@ -21,8 +21,15 @@
 #   --image-tar FILE         AISIX_IMAGE_TAR     offline `docker load` archive
 #                            Without --image, the loaded image is the one run.
 #   --name NAME              AISIX_CONTAINER_NAME  default: aster-ai-gateway
-#   --base-dir DIR           AISIX_BASE_DIR      default: /root/aisix
+#   --base-dir DIR           AISIX_BASE_DIR
+#                            default: <directory of this script>/aisix
 #                            mounted at /etc/aisix:rw
+#                            When this is omitted and a container of the
+#                            same name exists, --force, --upgrade, --status
+#                            and --uninstall use the host directory that
+#                            container mounts at /etc/aisix. An explicit
+#                            path that differs from that mount is refused
+#                            before anything is changed.
 #   --proxy-addr ADDR        AISIX_PROXY_ADDR    default: 0.0.0.0:8090
 #   --admin-addr ADDR        AISIX_ADMIN_ADDR    default: 127.0.0.1:3001
 #   --no-admin               AISIX_NO_ADMIN=1    set admin.enabled: false
@@ -32,37 +39,67 @@
 #   --log-max-file N         AISIX_LOG_MAX_FILE  default: 10
 #   --log-level LEVEL        AISIX_LOG_LEVEL     default: info
 #   --config-template FILE   AISIX_CONFIG_TEMPLATE
-#                            default: ../config.example.yaml beside this script
+#                            optional; when given, this file is used instead
+#                            of the config embedded in this script
+#   --allow-local-image      AISIX_ALLOW_LOCAL_IMAGE=1
+#                            if docker pull fails, use a local copy of the image
 #   --force                  replace an existing container of the same name
 #   --upgrade                change the image and keep the configuration
 #   --uninstall              remove the container and keep the configuration
 #   --status                 report container and listener state
 #   --help
 #
-# The default template is the checkout's config.example.yaml. The image does
-# not contain that file. The default image tag is latest, which moves. A
-# checkout template can be newer than the image that tag currently resolves
-# to; validation or boot then fails with the gateway's own error. Pass
-# --image to pin a release, or --config-template with a file that matches
-# the image.
+# Installation needs only this script. The default config is embedded
+# below: the active settings of config.example.yaml, without comments, the
+# etcd section, or the sample admin key. Keep that embedded config in sync
+# when config.example.yaml changes. --config-template overrides it.
+# The default image tag is latest, which moves. A newer template can
+# contain keys the running image rejects; validation or boot then fails
+# with the gateway's own error. Pass --image to pin a release, or
+# --config-template with a file that matches the image.
 #
 # File-mode notes:
 #   etcd and resources_file are mutually exclusive, so the generated config
-#   drops the etcd section and sets resources_file to /etc/aisix/resources.yaml.
-#   The sample admin_keys list is removed; the live key is injected from
-#   admin.env as AISIX_ADMIN__ADMIN_KEYS. config.yaml does not interpolate
-#   ${VAR}. A resources file holding only `_format_version: "2"` is valid.
+#   sets resources_file to /etc/aisix/resources.yaml and does not enable etcd.
+#   The live admin key is injected from admin.env as AISIX_ADMIN__ADMIN_KEYS.
+#   config.yaml does not interpolate ${VAR}. A resources file holding only
+#   `_format_version: "2"` is valid.
+#   resources.yaml is mode 600, owned by 10001:999. Backups of that file,
+#   including those the Admin API writes later, are mode 600 as well.
+#
+# Image pull:
+#   install, --force and --upgrade pull the image. A failed pull exits
+#   non-zero and leaves the existing container and files untouched, unless
+#   --allow-local-image / AISIX_ALLOW_LOCAL_IMAGE=1 is set or --image-tar
+#   was used. The final summary says when a local image was used.
+#
+# Stopping a container:
+#   The gateway treats SIGTERM as the start of a drain. /readyz becomes
+#   503 immediately, then the process keeps accepting for at least
+#   shutdown.min_drain_secs (default 30 when the key or the shutdown
+#   block is absent). AISIX_SHUTDOWN__MIN_DRAIN_SECS overrides the file.
+#   After that minimum it waits, with no deadline of its own, until no
+#   request is in flight. Listeners then close, and log flush can take up
+#   to 5 more seconds. --force rewrites config.yaml before the old
+#   container is stopped, so the stop timeout is taken from the config
+#   and environment the old container actually started with.
+#   docker stop waits for that minimum drain, then 120 seconds for
+#   in-flight streams, then 15 seconds for the rest of shutdown. After
+#   that the container is killed. An idle container normally exits during
+#   the minimum drain. A stop can therefore take a few minutes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
-DEFAULT_TEMPLATE="${SCRIPT_DIR}/../config.example.yaml"
+DEFAULT_BASE_DIR="${SCRIPT_DIR}/aisix"
 
 IMAGE="${AISIX_IMAGE:-ghcr.io/asterfusion/aster-ai-gateway:latest}"
 IMAGE_TAR="${AISIX_IMAGE_TAR:-}"
 IMAGE_EXPLICIT=0
 [[ -n "${AISIX_IMAGE+x}" ]] && IMAGE_EXPLICIT=1
 NAME="${AISIX_CONTAINER_NAME:-aster-ai-gateway}"
-BASE_DIR="${AISIX_BASE_DIR:-/root/aisix}"
+BASE_DIR="${AISIX_BASE_DIR:-$DEFAULT_BASE_DIR}"
+BASE_DIR_EXPLICIT=0
+[[ -n "${AISIX_BASE_DIR+x}" ]] && BASE_DIR_EXPLICIT=1
 PROXY_ADDR="${AISIX_PROXY_ADDR:-0.0.0.0:8090}"
 ADMIN_ADDR="${AISIX_ADMIN_ADDR:-127.0.0.1:3001}"
 METRICS_ADDR="${AISIX_METRICS_ADDR:-127.0.0.1:9094}"
@@ -70,11 +107,24 @@ CPUSET="${AISIX_CPUSET-0-3}"
 LOG_MAX_SIZE="${AISIX_LOG_MAX_SIZE:-20M}"
 LOG_MAX_FILE="${AISIX_LOG_MAX_FILE:-10}"
 LOG_LEVEL="${AISIX_LOG_LEVEL:-info}"
-CONFIG_TEMPLATE="${AISIX_CONFIG_TEMPLATE:-$DEFAULT_TEMPLATE}"
+CONFIG_TEMPLATE="${AISIX_CONFIG_TEMPLATE:-}"
+CONFIG_TEMPLATE_EXPLICIT=0
+[[ -n "${AISIX_CONFIG_TEMPLATE+x}" ]] && CONFIG_TEMPLATE_EXPLICIT=1
 NO_ADMIN=0
 case "${AISIX_NO_ADMIN:-}" in
   1|true|TRUE|yes|YES) NO_ADMIN=1 ;;
 esac
+ALLOW_LOCAL_IMAGE=0
+case "${AISIX_ALLOW_LOCAL_IMAGE:-}" in
+  1|true|TRUE|yes|YES) ALLOW_LOCAL_IMAGE=1 ;;
+esac
+USED_LOCAL_IMAGE=0
+USED_IMAGE_TAR=0
+STOP_TIMEOUT=0
+# Seconds after the minimum drain during which an in-flight stream may finish.
+IN_FLIGHT_GRACE_SECS=120
+# Log flush is capped at 5s; the rest covers listener close and process exit.
+POST_DRAIN_SECS=15
 
 FORCE=0
 ACTION=install
@@ -93,7 +143,7 @@ LOG_MAX_FILE_SET=0
 [[ -n "${AISIX_LOG_MAX_FILE+x}" ]] && LOG_MAX_FILE_SET=1
 
 usage() {
-  sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR==1 { next } /^set -euo pipefail$/ { exit } { sub(/^# ?/, ""); print }' "$0"
 }
 
 die() {
@@ -258,8 +308,8 @@ parse_args() {
       --image-tar=*) IMAGE_TAR="${1#*=}"; shift ;;
       --name) NAME="${2:-}"; shift 2 ;;
       --name=*) NAME="${1#*=}"; shift ;;
-      --base-dir) BASE_DIR="${2:-}"; shift 2 ;;
-      --base-dir=*) BASE_DIR="${1#*=}"; shift ;;
+      --base-dir) BASE_DIR="${2:-}"; BASE_DIR_EXPLICIT=1; shift 2 ;;
+      --base-dir=*) BASE_DIR="${1#*=}"; BASE_DIR_EXPLICIT=1; shift ;;
       --proxy-addr) PROXY_ADDR="${2:-}"; shift 2 ;;
       --proxy-addr=*) PROXY_ADDR="${1#*=}"; shift ;;
       --admin-addr) ADMIN_ADDR="${2:-}"; shift 2 ;;
@@ -274,8 +324,9 @@ parse_args() {
       --log-max-file=*) LOG_MAX_FILE="${1#*=}"; LOG_MAX_FILE_SET=1; shift ;;
       --log-level) LOG_LEVEL="${2:-}"; shift 2 ;;
       --log-level=*) LOG_LEVEL="${1#*=}"; shift ;;
-      --config-template) CONFIG_TEMPLATE="${2:-}"; shift 2 ;;
-      --config-template=*) CONFIG_TEMPLATE="${1#*=}"; shift ;;
+      --config-template) CONFIG_TEMPLATE="${2:-}"; CONFIG_TEMPLATE_EXPLICIT=1; shift 2 ;;
+      --config-template=*) CONFIG_TEMPLATE="${1#*=}"; CONFIG_TEMPLATE_EXPLICIT=1; shift ;;
+      --allow-local-image) ALLOW_LOCAL_IMAGE=1; shift ;;
       --no-admin) NO_ADMIN=1; shift ;;
       --force) FORCE=1; shift ;;
       --upgrade) ACTION=upgrade; shift ;;
@@ -354,16 +405,45 @@ check_ports() {
 }
 
 ensure_template() {
-  if [[ -f "$CONFIG_TEMPLATE" ]]; then
-    CONFIG_TEMPLATE="$(abs_path "$CONFIG_TEMPLATE")"
+  [[ "$CONFIG_TEMPLATE_EXPLICIT" -eq 1 ]] || return 0
+  [[ -n "$CONFIG_TEMPLATE" ]] || die "--config-template must not be empty"
+  [[ -f "$CONFIG_TEMPLATE" ]] || die "config template not found: $CONFIG_TEMPLATE"
+  CONFIG_TEMPLATE="$(abs_path "$CONFIG_TEMPLATE")"
+}
+
+canonical_dir() {
+  local p=$1
+  if [[ -d "$p" ]]; then
+    (cd "$p" && pwd -P)
+  elif [[ "$p" = /* ]]; then
+    printf '%s\n' "$p"
+  else
+    printf '%s\n' "$(pwd -P)/$p"
+  fi
+}
+
+container_base_mount() {
+  local src
+  src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/aisix"}}{{.Source}}{{end}}{{end}}' "$NAME")"
+  [[ -n "$src" ]] || die "container $NAME has no /etc/aisix mount"
+  canonical_dir "$src"
+}
+
+# When the caller did not name a base dir, follow the existing container's
+# mount. An explicit path that differs is refused before anything is touched.
+resolve_base_dir_from_container() {
+  local mounted explicit
+  container_exists || return 0
+  mounted="$(container_base_mount)"
+  if [[ "$BASE_DIR_EXPLICIT" -eq 0 ]]; then
+    BASE_DIR="$mounted"
     return 0
   fi
-  if [[ "$CONFIG_TEMPLATE" = "$DEFAULT_TEMPLATE" ]]; then
-    die "config template not found at $DEFAULT_TEMPLATE
-The image does not contain config.example.yaml. Run this script from a
-repository checkout, or pass --config-template FILE."
+  explicit="$(canonical_dir "$BASE_DIR")"
+  if [[ "$explicit" != "$mounted" ]]; then
+    die "base dir $explicit does not match the directory container $NAME mounts at /etc/aisix ($mounted)"
   fi
-  die "config template not found: $CONFIG_TEMPLATE"
+  BASE_DIR="$mounted"
 }
 
 image_id() {
@@ -412,15 +492,17 @@ load_or_pull_image() {
         die "docker load reported more than one image (${loaded[*]}); pass --image with the one to run"
       fi
     fi
+    USED_IMAGE_TAR=1
   else
     echo "pulling $IMAGE"
     if ! docker pull "$IMAGE"; then
-      if docker image inspect "$IMAGE" >/dev/null 2>&1; then
-        echo "pull of $IMAGE failed; using the local copy instead" >&2
+      if [[ "$ALLOW_LOCAL_IMAGE" -eq 1 ]] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        echo "pull of $IMAGE failed; using the local copy because --allow-local-image is set" >&2
         echo "local version: $(image_version "$IMAGE" 2>/dev/null || echo unknown)" >&2
         echo "local digest:  $(image_id "$IMAGE")" >&2
+        USED_LOCAL_IMAGE=1
       else
-        die "failed to pull $IMAGE"
+        die "failed to pull $IMAGE; not using a local copy. Pass --allow-local-image to use one, or --image-tar for an offline archive."
       fi
     fi
   fi
@@ -441,6 +523,21 @@ prepare_base_dir() {
   chmod 755 "$BASE_DIR"
 }
 
+secure_resources_files() {
+  local f
+  if [[ -f "${BASE_DIR}/resources.yaml" ]]; then
+    chown 10001:999 "${BASE_DIR}/resources.yaml"
+    chmod 600 "${BASE_DIR}/resources.yaml"
+  fi
+  # An earlier version of this script left resources.yaml and its backups
+  # at 644. Tighten those leftovers whenever this script touches the dir.
+  for f in "${BASE_DIR}"/resources.yaml.bak.*; do
+    [[ -f "$f" ]] || continue
+    chown 10001:999 "$f"
+    chmod 600 "$f"
+  done
+}
+
 backup_existing_files() {
   BACKUP_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
   if [[ -f "${BASE_DIR}/config.yaml" ]]; then
@@ -449,6 +546,7 @@ backup_existing_files() {
   fi
   if [[ -f "${BASE_DIR}/resources.yaml" ]]; then
     cp -a "${BASE_DIR}/resources.yaml" "${BASE_DIR}/resources.yaml.bak.${BACKUP_STAMP}"
+    chmod 600 "${BASE_DIR}/resources.yaml.bak.${BACKUP_STAMP}"
     echo "backed up resources.yaml to resources.yaml.bak.${BACKUP_STAMP}"
   fi
 }
@@ -465,6 +563,7 @@ restore_backups() {
   if [[ -f "${BASE_DIR}/resources.yaml.bak.${BACKUP_STAMP}" ]]; then
     cp -a "${BASE_DIR}/resources.yaml.bak.${BACKUP_STAMP}" "${BASE_DIR}/resources.yaml"
   fi
+  secure_resources_files
 }
 
 resolve_existing_base_dir() {
@@ -519,11 +618,57 @@ ensure_resources() {
     echo "wrote $f"
   fi
   chown 10001:999 "$f"
-  chmod u+rw,g+r,o+r "$f"
+  chmod 600 "$f"
+}
+
+# Embedded copy of the active settings in config.example.yaml. Keep this
+# in sync when that file changes. Comments, the etcd section, and the
+# sample admin key are omitted on purpose.
+write_embedded_config() {
+  local dest=$1
+  {
+    printf 'resources_file: "/etc/aisix/resources.yaml"\n\n'
+    printf 'proxy:\n  addr: "%s"\n\n' "$PROXY_ADDR"
+    printf 'admin:\n'
+    if [[ "$NO_ADMIN" -eq 1 ]]; then
+      printf '  enabled: false\n'
+    fi
+    printf '  addr: "%s"\n\n' "$ADMIN_ADDR"
+    printf 'observability:\n'
+    printf '  service_name: "aisix"\n'
+    printf '  log_level: "%s"\n' "$LOG_LEVEL"
+    printf '  access_log: true\n'
+    printf '  metrics:\n'
+    printf '    labels: {}\n'
+    printf '    prometheus:\n'
+    printf '      enabled: true\n'
+    printf '      path: "/metrics"\n'
+    printf '      addr: "%s"\n' "$METRICS_ADDR"
+    printf '  debug:\n'
+    printf '    enabled: true\n'
+    printf '    addr: "127.0.0.1:9091"\n'
+    printf '  heap_profiling:\n'
+    printf '    auto_dump:\n'
+    printf '      enabled: true\n'
+    printf '      thresholds: [0.8, 0.9]\n'
+    printf '      dir: "/var/lib/aisix/heap"\n'
+    printf '      keep: 5\n\n'
+    printf 'cache:\n  backend: "memory"\n\n'
+    printf 'ratelimit:\n  backend: "memory"\n\n'
+    printf 'upstream:\n  pool_idle_timeout_secs: 30\n\n'
+    printf 'downstream:\n  idle_timeout_secs: 0\n\n'
+    printf 'shutdown:\n  min_drain_secs: 30\n'
+  } >"$dest"
 }
 
 generate_config() {
   local src=$1 dest=$2 tmp
+  if [[ "$CONFIG_TEMPLATE_EXPLICIT" -eq 0 ]]; then
+    write_embedded_config "$dest"
+    chown 10001:999 "$dest"
+    chmod 644 "$dest"
+    return 0
+  fi
   new_private_tmp
   tmp="$NEW_PRIVATE_TMP"
   awk -v proxy_addr="$PROXY_ADDR" \
@@ -641,7 +786,7 @@ validate_resources() {
       --entrypoint /usr/local/bin/aisix \
       "$image" validate --resources /etc/aisix/resources.yaml; then
     echo "install_from_docker.sh: aisix validate --resources failed." >&2
-    echo "If this image is older than the checkout template, pass --config-template" >&2
+    echo "If this image is older than the embedded default config, pass --config-template" >&2
     echo "with a file that matches the image, or pick an image that matches the template." >&2
     return 1
   fi
@@ -716,7 +861,7 @@ self_check() {
     if (( now >= deadline )); then
       show_logs
       echo "install_from_docker.sh: timed out waiting for /livez, /readyz and /metrics to return 200" >&2
-      echo "If the container exited on config load, the checkout template may contain keys this image rejects." >&2
+      echo "If the container exited on config load, the embedded default config or --config-template file may contain keys this image rejects." >&2
       echo "Pass --config-template with a file that matches the image." >&2
       return 1
     fi
@@ -772,6 +917,71 @@ print_summary() {
   echo "  metrics: http://${METRICS_ADDR}/metrics"
   echo "  logs:    docker logs -f $NAME"
   echo "  key file: ${BASE_DIR}/admin.env"
+  if [[ "$USED_IMAGE_TAR" -eq 1 ]]; then
+    echo "  image source: loaded from $IMAGE_TAR"
+  elif [[ "$USED_LOCAL_IMAGE" -eq 1 ]]; then
+    echo "  image source: local copy of $IMAGE (pull failed; --allow-local-image)"
+  else
+    echo "  image source: pulled $IMAGE"
+  fi
+}
+
+read_min_drain_secs() {
+  local cfg=$1 val="" env_val=""
+  if [[ -f "$cfg" ]]; then
+    val="$(awk '
+      $0 ~ /^shutdown:[[:space:]]*\{/ {
+        if (match($0, /min_drain_secs:[[:space:]]*"?[0-9]+"?/)) {
+          s = substr($0, RSTART, RLENGTH)
+          gsub(/[^0-9]/, "", s)
+          print s
+          exit
+        }
+        print "unparsed"
+        exit
+      }
+      $0 ~ /^shutdown:[[:space:]]*($|#)/ { in_s=1; next }
+      in_s && $0 ~ /^[^[:space:]#]/ { in_s=0 }
+      in_s && $0 ~ /^[[:space:]]+min_drain_secs:[[:space:]]*/ {
+        line=$0
+        sub(/^[^:]*:[[:space:]]*/, "", line)
+        sub(/[[:space:]]+#.*$/, "", line)
+        gsub(/["'\''[:space:]]/, "", line)
+        print line
+        exit
+      }
+    ' "$cfg")"
+  fi
+  if container_exists; then
+    env_val="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" \
+      | awk -F= '$1=="AISIX_SHUTDOWN__MIN_DRAIN_SECS" { print $2; exit }')"
+  fi
+  if [[ "$env_val" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$env_val"
+  elif [[ "$val" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$val"
+  elif [[ -n "$val" ]]; then
+    die "could not parse shutdown.min_drain_secs from $cfg"
+  else
+    printf '30\n'
+  fi
+}
+
+capture_stop_timeout() {
+  local drain
+  drain="$(read_min_drain_secs "${BASE_DIR}/config.yaml")"
+  STOP_TIMEOUT=$((drain + IN_FLIGHT_GRACE_SECS + POST_DRAIN_SECS))
+}
+
+stop_container_gracefully() {
+  local target=$1
+  # --force captures the timeout before it rewrites config.yaml. Keep that
+  # value: the old container is still running with the previous drain.
+  if [[ "$STOP_TIMEOUT" -eq 0 ]]; then
+    capture_stop_timeout
+  fi
+  echo "stopping $target; this can take up to ${STOP_TIMEOUT}s (minimum drain, then up to ${IN_FLIGHT_GRACE_SECS}s for in-flight streams, then shutdown)"
+  docker stop -t "$STOP_TIMEOUT" "$target" >/dev/null
 }
 
 park_existing_container() {
@@ -779,9 +989,7 @@ park_existing_container() {
   if docker inspect "$PREV_NAME" >/dev/null 2>&1; then
     docker rm -f "$PREV_NAME" >/dev/null
   fi
-  # The gateway drains for min_drain_secs (30 in the example config) after
-  # SIGTERM. Cap the wait so a replacement is not blocked on a full drain.
-  docker stop -t 10 "$NAME" >/dev/null
+  stop_container_gracefully "$NAME"
   docker rename "$NAME" "$PREV_NAME"
 }
 
@@ -840,8 +1048,13 @@ do_install() {
     replacing=1
   fi
 
+  resolve_base_dir_from_container
   resolve_existing_base_dir
   refuse_if_base_dir_mounted_elsewhere
+  # Capture the running container's drain settings before --force rewrites config.yaml.
+  if [[ "$replacing" -eq 1 ]]; then
+    capture_stop_timeout
+  fi
   # A fresh install must notice a port conflict before it rewrites a base dir
   # that another gateway may already be using. --force skips this check because
   # the container being replaced still holds those ports.
@@ -854,6 +1067,7 @@ do_install() {
   print_image_identity "$IMAGE"
 
   prepare_base_dir
+  secure_resources_files
   backup_existing_files
   if [[ "$replacing" -eq 0 ]]; then
     FRESH_ROLLBACK=1
@@ -918,6 +1132,7 @@ do_upgrade() {
   local old_image old_image_id
   preflight_root_docker
   container_exists || die "container $NAME does not exist; install first"
+  resolve_base_dir_from_container
   [[ -f "${BASE_DIR}/config.yaml" ]] || die "config.yaml not found in $BASE_DIR; cannot upgrade"
   [[ -f "${BASE_DIR}/admin.env" ]] || die "admin.env not found in $BASE_DIR; cannot upgrade"
   [[ -f "${BASE_DIR}/resources.yaml" ]] || die "resources.yaml not found in $BASE_DIR; cannot upgrade"
@@ -926,6 +1141,7 @@ do_upgrade() {
   read_runtime_addrs_from_config
   preserve_upgrade_runtime
   check_cpuset
+  capture_stop_timeout
   old_image="$(container_image)"
   # Record the image ID before a moving tag such as latest is pulled again.
   old_image_id="$(docker inspect -f '{{.Image}}' "$NAME")"
@@ -939,6 +1155,8 @@ do_upgrade() {
   print_image_identity "$IMAGE" "image"
   echo "upgrading $NAME from $old_image ($old_image_id) to $IMAGE ($(image_id "$IMAGE"))"
   validate_resources "$IMAGE"
+  # Tighten modes only after the pull succeeded, so a failed pull leaves files untouched.
+  secure_resources_files
 
   park_existing_container
   ROLLBACK_ARMED=1
@@ -971,9 +1189,13 @@ do_upgrade() {
 
 do_uninstall() {
   preflight_root_docker
+  if container_exists; then
+    resolve_base_dir_from_container
+  fi
   BASE_DIR="$(cd "$BASE_DIR" 2>/dev/null && pwd || printf '%s' "$BASE_DIR")"
   if container_exists; then
-    docker rm -f "$NAME" >/dev/null
+    stop_container_gracefully "$NAME"
+    docker rm "$NAME" >/dev/null
     echo "removed container $NAME"
   else
     echo "container $NAME is not present"
@@ -983,6 +1205,9 @@ do_uninstall() {
 
 do_status() {
   preflight_root_docker
+  if container_exists; then
+    resolve_base_dir_from_container
+  fi
   if [[ -d "$BASE_DIR" ]]; then
     BASE_DIR="$(cd "$BASE_DIR" && pwd)"
   fi
