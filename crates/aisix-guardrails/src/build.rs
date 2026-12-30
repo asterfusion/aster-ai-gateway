@@ -401,6 +401,230 @@ impl<K: PartialEq, T> LiveBuild<K, T> {
 /// a monitored row does not act on that decision either — an operator who
 /// wants an unreachable provider to refuse traffic is asking for
 /// enforcement, which is what `block` mode is.
+/// Error returned by [`validate_guardrail_for_write`] when a candidate
+/// guardrail cannot be safely accepted by the Admin write API.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GuardrailPreflightError {
+    /// Operator-supplied configuration is invalid (HTTP 400).
+    #[error("{0}")]
+    Invalid(String),
+    /// Runtime capability needed to build the guardrail is temporarily
+    /// unavailable (HTTP 500).
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+fn validate_guardrail_url(field: &str, raw: &str) -> Result<(), GuardrailPreflightError> {
+    let url = reqwest::Url::parse(raw).map_err(|_| {
+        GuardrailPreflightError::Invalid(format!("{field} must be a valid http or https URL"))
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(GuardrailPreflightError::Invalid(format!(
+            "{field} must use the http or https scheme"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(GuardrailPreflightError::Invalid(format!(
+            "{field} must not include userinfo credentials"
+        )));
+    }
+    let Some(host_str) = url.host_str().filter(|h| !h.is_empty()) else {
+        return Err(GuardrailPreflightError::Invalid(format!(
+            "{field} must include a host"
+        )));
+    };
+    let bare_host = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                let is_v6_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                let is_mapped_link_local = v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local());
+                let is_compat_link_local = v6.to_ipv4().is_some_and(|v4| v4.is_link_local());
+                is_v6_link_local || is_mapped_link_local || is_compat_link_local
+            }
+        };
+        if blocked {
+            return Err(GuardrailPreflightError::Invalid(format!(
+                "{field} must not target a link-local IP address"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_stream_processing_mode(value: &str) -> Result<(), GuardrailPreflightError> {
+    match value {
+        "window" | "buffer_full" => Ok(()),
+        _ => Err(GuardrailPreflightError::Invalid(
+            "stream_processing_mode must be \"window\" or \"buffer_full\"".into(),
+        )),
+    }
+}
+
+fn validate_on_buffer_exceeded(value: &str) -> Result<(), GuardrailPreflightError> {
+    match value {
+        "fail_closed" | "fail_open" => Ok(()),
+        _ => Err(GuardrailPreflightError::Invalid(
+            "on_buffer_exceeded must be \"fail_closed\" or \"fail_open\"".into(),
+        )),
+    }
+}
+
+/// Preflight check for Admin API guardrail writes (create / replace).
+///
+/// Validates semantic constraints that JSON Schema alone does not enforce:
+/// - `enforcement_mode`, `stream_processing_mode`, `on_buffer_exceeded`,
+///   and `service_level` allowed values;
+/// - URL syntax, scheme (`http`/`https`), absence of userinfo, and rejection
+///   of literal link-local IP addresses;
+/// - `semantic` embedding model existence and embedding modality in
+///   `snapshot`;
+/// - full runtime build via `build_one` (regex compilation, PII rules,
+///   OpenAI thresholds, QuickJS script compilation, compiled-in feature
+///   availability), even when `row.enabled == false`.
+pub fn validate_guardrail_for_write(
+    row: &DomainGuardrail,
+    snapshot: &AisixSnapshot,
+    bedrock_endpoint_url: Option<&str>,
+    embedder: &GuardrailEmbedderSlot,
+) -> Result<(), GuardrailPreflightError> {
+    match row.enforcement_mode.as_str() {
+        "block" | "monitor" => {}
+        _ => {
+            return Err(GuardrailPreflightError::Invalid(
+                "enforcement_mode must be \"block\" or \"monitor\"".into(),
+            ));
+        }
+    }
+
+    match &row.config {
+        GuardrailKind::Keyword(_) | GuardrailKind::Bedrock(_) => {}
+        GuardrailKind::AzureContentSafety(cfg) => {
+            validate_guardrail_url("endpoint", &cfg.endpoint)?;
+        }
+        GuardrailKind::AzureContentSafetyTextModeration(cfg) => {
+            validate_guardrail_url("endpoint", &cfg.endpoint)?;
+            validate_stream_processing_mode(&cfg.stream_processing_mode)?;
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+        }
+        GuardrailKind::AliyunTextModeration(cfg) => {
+            if let Some(ep) = cfg.endpoint.as_deref() {
+                validate_guardrail_url("endpoint", ep)?;
+            }
+            validate_stream_processing_mode(&cfg.stream_processing_mode)?;
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+        }
+        GuardrailKind::AliyunAiGuardrail(cfg) => {
+            if let Some(ep) = cfg.endpoint.as_deref() {
+                validate_guardrail_url("endpoint", ep)?;
+            }
+            match cfg.service_level.as_str() {
+                "pro" | "basic" => {}
+                _ => {
+                    return Err(GuardrailPreflightError::Invalid(
+                        "service_level must be \"pro\" or \"basic\"".into(),
+                    ));
+                }
+            }
+            validate_stream_processing_mode(&cfg.stream_processing_mode)?;
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+        }
+        GuardrailKind::Pii(cfg) => {
+            validate_stream_processing_mode(&cfg.stream_processing_mode)?;
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+        }
+        GuardrailKind::Lakera(cfg) => {
+            if let Some(ep) = cfg.endpoint.as_deref() {
+                validate_guardrail_url("endpoint", ep)?;
+            }
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+        }
+        GuardrailKind::OpenaiModeration(cfg) => {
+            if let Some(ep) = cfg.endpoint.as_deref() {
+                validate_guardrail_url("endpoint", ep)?;
+            }
+        }
+        GuardrailKind::Presidio(cfg) => {
+            validate_guardrail_url("analyzer_url", &cfg.analyzer_url)?;
+            validate_guardrail_url("anonymizer_url", &cfg.anonymizer_url)?;
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+        }
+        GuardrailKind::Semantic(cfg) => {
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+            let target = if let Some(model_id) =
+                cfg.embedding_model_id.as_deref().filter(|s| !s.is_empty())
+            {
+                let Some(entry) = snapshot.models.get_by_id(model_id) else {
+                    return Err(GuardrailPreflightError::Invalid(format!(
+                        "embedding_model_id {model_id:?} does not exist"
+                    )));
+                };
+                entry
+            } else if !cfg.embedding_model.is_empty() {
+                let Some(entry) = snapshot.models.get_by_name(&cfg.embedding_model) else {
+                    return Err(GuardrailPreflightError::Invalid(format!(
+                        "embedding_model {:?} does not exist",
+                        cfg.embedding_model
+                    )));
+                };
+                entry
+            } else {
+                return Err(GuardrailPreflightError::Invalid(
+                    "semantic guardrail requires embedding_model or embedding_model_id".into(),
+                ));
+            };
+            if !target.value.is_embedding() {
+                return Err(GuardrailPreflightError::Invalid(format!(
+                    "semantic guardrail model {:?} is not an embedding model",
+                    target.value.display_name
+                )));
+            }
+        }
+        GuardrailKind::Custom(cfg) => {
+            validate_stream_processing_mode(&cfg.stream_processing_mode)?;
+            validate_on_buffer_exceeded(&cfg.on_buffer_exceeded)?;
+        }
+        GuardrailKind::Headroom(cfg) => {
+            validate_guardrail_url("api_base", &cfg.api_base)?;
+            if row.enforcement_mode != "block" {
+                return Err(GuardrailPreflightError::Invalid(
+                    "headroom guardrail only supports enforcement_mode \"block\"".into(),
+                ));
+            }
+            if row.hook_point != GuardrailHookPoint::Input {
+                return Err(GuardrailPreflightError::Invalid(
+                    "headroom guardrail only supports hook_point \"input\"".into(),
+                ));
+            }
+            if row.input_messages != GuardrailInputMessages::All {
+                return Err(GuardrailPreflightError::Invalid(
+                    "headroom guardrail only supports input_messages \"all\"".into(),
+                ));
+            }
+        }
+    }
+
+    match build_one(row, bedrock_endpoint_url, embedder) {
+        Ok(_) => Ok(()),
+        Err(BuildError::FeatureDisabled(feature)) => {
+            Err(GuardrailPreflightError::Invalid(format!(
+                "guardrail kind requires feature `{feature}`, which is not enabled in this build"
+            )))
+        }
+        Err(err @ BuildError::EmbedderUnavailable) => {
+            Err(GuardrailPreflightError::Unavailable(err.status_reason()))
+        }
+        Err(err) if err.is_transient() => {
+            Err(GuardrailPreflightError::Unavailable(err.status_reason()))
+        }
+        Err(err) => Err(GuardrailPreflightError::Invalid(err.status_reason())),
+    }
+}
+
 pub(crate) fn build_one(
     row: &DomainGuardrail,
     bedrock_endpoint_url: Option<&str>,

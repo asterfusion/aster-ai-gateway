@@ -366,6 +366,30 @@ async fn guardrails_round_trip_through_real_etcd() {
         }),
     )
     .await;
+
+    // Secrets are redacted in etcd mode too.
+    let prefix = unique_prefix();
+    let mut client = etcd_client_for(&url).await;
+    let key = format!("{prefix}/guardrails/g-secret-1");
+    let doc = json!({
+        "name": "it-lakera",
+        "kind": "lakera",
+        "api_key": "PLACEHOLDER_ETCD_LAKERA_SECRET"
+    });
+    client
+        .put(key.clone(), serde_json::to_vec(&doc).unwrap(), None)
+        .await
+        .unwrap();
+    let state = build_state(&url, &prefix).await;
+    let resp = build_router(state)
+        .oneshot(auth_req("GET", "/admin/v1/guardrails/g-secret-1", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let got: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(got["value"]["api_key"], "***");
+    let _ = client.delete(key, None).await;
 }
 
 #[tokio::test]
@@ -448,6 +472,12 @@ async fn admin_writes_are_refused_against_real_etcd() {
         ("POST", "/admin/v1/models"),
         ("PUT", "/admin/v1/models/any-id"),
         ("DELETE", "/admin/v1/models/any-id"),
+        ("POST", "/admin/v1/guardrails"),
+        ("PUT", "/admin/v1/guardrails/any-id"),
+        ("DELETE", "/admin/v1/guardrails/any-id"),
+        ("POST", "/admin/v1/guardrail_attachments"),
+        ("PUT", "/admin/v1/guardrail_attachments/any-id"),
+        ("DELETE", "/admin/v1/guardrail_attachments/any-id"),
     ] {
         let app = build_router(state.clone());
         let body = if method == "DELETE" {

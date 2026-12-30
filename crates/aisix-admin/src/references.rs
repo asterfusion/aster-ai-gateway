@@ -601,11 +601,34 @@ pub fn referrers_of_team(snapshot: &AisixSnapshot, id: &str) -> Vec<Referrer> {
             push(&mut out, "rate_limit_policies", &entry.id, "", field);
         }
     }
+    for entry in snapshot.guardrail_attachments.entries() {
+        if entry.value.scope_type == GuardrailScopeType::Team
+            && entry.value.scope_id.as_deref() == Some(id)
+        {
+            push(&mut out, "guardrail_attachments", &entry.id, "", "scope_id");
+        }
+    }
     for entry in snapshot.budgets.entries() {
         if let Some(field) = budget_refs(&entry.value, "team", id)
             .or_else(|| budget_refs(&entry.value, "team_member", id))
         {
             push(&mut out, "budgets", &entry.id, "", field);
+        }
+    }
+    out
+}
+
+pub fn referrers_of_guardrail(snapshot: &AisixSnapshot, id: &str) -> Vec<Referrer> {
+    let mut out = Vec::new();
+    for entry in snapshot.guardrail_attachments.entries() {
+        if entry.value.guardrail_id == id {
+            push(
+                &mut out,
+                "guardrail_attachments",
+                &entry.id,
+                "",
+                "guardrail_id",
+            );
         }
     }
     out
@@ -674,6 +697,19 @@ pub fn referrers_of_api_key(snapshot: &AisixSnapshot, id: &str) -> Vec<Referrer>
             && entry.value.scope_id.as_deref() == Some(id)
         {
             push(&mut out, "guardrail_attachments", &entry.id, "", "scope_id");
+        }
+        if let Some(ex) = &entry.value.exclusion {
+            if ex.scope_type == GuardrailExclusionScope::ApiKey
+                && ex.scope_id.as_deref() == Some(id)
+            {
+                push(
+                    &mut out,
+                    "guardrail_attachments",
+                    &entry.id,
+                    "",
+                    "exclusion.scope_id",
+                );
+            }
         }
     }
     for entry in snapshot.budgets.entries() {

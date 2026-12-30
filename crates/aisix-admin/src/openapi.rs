@@ -38,7 +38,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
   "info": {
     "title": "AISIX OSS Admin API",
     "version": "dev",
-    "description": "The AISIX OSS Admin API is an optional operational interface for inspecting and, in standalone file mode, managing a directly operated open-source AISIX gateway. Resource-management routes list loaded models, caller API keys, provider credentials, teams, rate-limit policies, guardrails, MCP servers, A2A agents, cache policies, and observability exporters, and report per-model upstream health. In standalone file mode, when the Admin listener is enabled, the API can create, update, and delete provider keys, models, teams, caller API keys, and rate-limit policies; deleting a resource that is still referenced returns 409 Conflict. Standalone etcd mode currently answers those writes with 409. The same listener provides a playground that forwards test completion requests through the gateway.\n\nResources can also be configured declaratively through a `resources_file` (`resources.yaml`, reloaded on SIGHUP) or direct etcd writes. See the resources file reference at https://docs.api7.ai/ai-gateway/reference/resources-file.\n\nGateways connected to AISIX Enterprise or AISIX Cloud do not expose this listener. Configure them through the corresponding control plane."
+    "description": "The AISIX OSS Admin API is an optional operational interface for inspecting and, in standalone file mode, managing a directly operated open-source AISIX gateway. Resource-management routes list loaded models, caller API keys, provider credentials, teams, rate-limit policies, guardrails, guardrail attachments, MCP servers, A2A agents, cache policies, and observability exporters, and report per-model upstream health. In standalone file mode, when the Admin listener is enabled, the API can create, update, and delete provider keys, models, teams, caller API keys, rate-limit policies, guardrails, and guardrail attachments; deleting a resource that is still referenced returns 409 Conflict. Standalone etcd mode currently answers those writes with 409. The same listener provides a playground that forwards test completion requests through the gateway.\n\nResources can also be configured declaratively through a `resources_file` (`resources.yaml`, reloaded on SIGHUP) or direct etcd writes. See the resources file reference at https://docs.api7.ai/ai-gateway/reference/resources-file.\n\nGateways connected to AISIX Enterprise or AISIX Cloud do not expose this listener. Configure them through the corresponding control plane."
   },
   "paths": {
     "/livez": {
@@ -1570,7 +1570,77 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Guardrails"
         ],
-        "description": "List all configured guardrail resources."
+        "description": "List all configured guardrail resources. Credential fields are redacted as `***` unless stored as a single `${VAR}` reference."
+      },
+      "post": {
+        "summary": "Create Guardrail",
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "Create a guardrail resource in standalone file mode and hot-reload the live snapshot. A newly created guardrail does not screen traffic until attached via `/admin/v1/guardrail_attachments`. Credential fields are redacted in the response.",
+        "requestBody": {
+          "description": "Guardrail configuration object (optionally including a canonical UUID `id`).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Guardrail"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuardrailEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, URL, regex/script, or missing referenced embedding model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name or id, dangling attachment reference, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/guardrails/{id}": {
@@ -1633,7 +1703,498 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Guardrails"
         ],
-        "description": "Get a guardrail resource by ID."
+        "description": "Get a guardrail resource by ID with an `ETag` header. Credential fields are redacted as `***` unless stored as a single `${VAR}` reference."
+      },
+      "put": {
+        "summary": "Replace Guardrail",
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "Replace a guardrail resource in standalone file mode. Supports `If-Match`. Sending `***` for a secret field preserves the existing on-disk value when `kind` is unchanged.",
+        "requestBody": {
+          "description": "Complete replacement guardrail configuration object.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Guardrail"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuardrailEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, URL, regex/script, or invalid secret preservation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate name, If-Match mismatch, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Guardrail",
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "Delete a guardrail resource in standalone file mode. Supports `If-Match`. Returns 409 if any guardrail attachment still references it.",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "deleted",
+                    "id"
+                  ],
+                  "properties": {
+                    "deleted": {
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: still referenced by a guardrail attachment, If-Match mismatch, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/guardrail_attachments": {
+      "get": {
+        "summary": "List Guardrail Attachments",
+        "parameters": [
+          {
+            "name": "guardrail_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional filter returning only attachments referencing this guardrail ID.",
+            "example": "b0c04774-216f-4fb2-96f0-5f7f0a75b76a"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GuardrailAttachmentEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "List all configured guardrail attachment resources, optionally filtered by `guardrail_id`."
+      },
+      "post": {
+        "summary": "Create Guardrail Attachment",
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "Bind a guardrail to an environment, model, MCP server, API key, team, or passthrough route in standalone file mode and hot-reload the live guardrail index.",
+        "requestBody": {
+          "description": "Guardrail attachment configuration object (optionally including a canonical UUID `id`).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuardrailAttachment"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuardrailAttachmentEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced guardrail/target resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: duplicate id, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/guardrail_attachments/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "Guardrail attachment resource ID, the ID segment of its etcd key, or the entry's `id` in a resources file.",
+          "example": "00000000-0000-4000-8000-000000000201"
+        }
+      ],
+      "get": {
+        "summary": "Get Guardrail Attachment by ID",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuardrailAttachmentEntry"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "Get a guardrail attachment resource by ID with an `ETag` header."
+      },
+      "put": {
+        "summary": "Replace Guardrail Attachment",
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "Replace a guardrail attachment resource in standalone file mode. Supports `If-Match`.",
+        "requestBody": {
+          "description": "Complete replacement guardrail attachment configuration object.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuardrailAttachment"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuardrailAttachmentEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body, schema, or missing referenced guardrail/target resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: If-Match mismatch, concurrent modification, or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Guardrail Attachment",
+        "tags": [
+          "Guardrails"
+        ],
+        "description": "Delete a guardrail attachment resource in standalone file mode. Supports `If-Match`.",
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "deleted",
+                    "id"
+                  ],
+                  "properties": {
+                    "deleted": {
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid admin key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: If-Match mismatch or writes unsupported in this deployment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration store or write operation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/admin/v1/cache_policies": {
@@ -3397,7 +3958,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           },
           "value": {
             "$ref": "#/components/schemas/Guardrail",
-            "description": "Stored guardrail configuration."
+            "description": "Stored guardrail configuration with credential fields redacted as `***` unless stored as a single `${VAR}` reference."
           },
           "revision": {
             "type": "integer",
@@ -3405,7 +3966,32 @@ const OPENAPI_JSON_BASE: &str = r##"{
             "example": 1845
           }
         },
-        "description": "Stored Admin API resource entry."
+        "description": "Stored Admin API guardrail entry with redacted credentials."
+      },
+      "GuardrailAttachmentEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "value",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Resource ID, as assigned by the active resource source.",
+            "example": "00000000-0000-4000-8000-000000000201"
+          },
+          "value": {
+            "$ref": "#/components/schemas/GuardrailAttachment",
+            "description": "Stored guardrail attachment configuration."
+          },
+          "revision": {
+            "type": "integer",
+            "description": "Monotonic resource revision: the etcd mod_revision of the entry, or the load generation in file mode.",
+            "example": 1845
+          }
+        },
+        "description": "Stored Admin API guardrail attachment entry."
       },
       "CachePolicyEntry": {
         "type": "object",
@@ -3870,6 +4456,10 @@ const RESOURCE_SCHEMAS: &[(&str, &str)] = &[
         include_str!("../../../schemas/resources/guardrail.schema.json"),
     ),
     (
+        "GuardrailAttachment",
+        include_str!("../../../schemas/resources/guardrail_attachment.schema.json"),
+    ),
+    (
         "CachePolicy",
         include_str!("../../../schemas/resources/cache_policy.schema.json"),
     ),
@@ -4215,6 +4805,30 @@ fn add_missing_property_descriptions(doc: &mut Value) {
             "/components/schemas/RateLimitPolicy/properties/max_tokens",
             "Classic-form token cap for the window.",
         ),
+        (
+            "/components/schemas/GuardrailExclusion/properties/scope_type",
+            "Dimension matched by this exclusion rule (`api_key`, `model`, or `model_tag`).",
+        ),
+        (
+            "/components/schemas/GuardrailExclusion/properties/scope_id",
+            "Target resource UUID when `scope_type` is `api_key` or `model`.",
+        ),
+        (
+            "/components/schemas/GuardrailExclusion/properties/model_tag",
+            "Target model tag when `scope_type` is `model_tag`.",
+        ),
+        (
+            "/components/schemas/GuardrailExclusion/properties/enabled",
+            "Whether this exclusion rule is active.",
+        ),
+        (
+            "/components/schemas/GuardrailModelTag/properties/key",
+            "Model tag key.",
+        ),
+        (
+            "/components/schemas/GuardrailModelTag/properties/value",
+            "Model tag value.",
+        ),
     ] {
         if let Some(Value::Object(map)) = doc.pointer_mut(pointer) {
             map.entry("description".to_string())
@@ -4508,6 +5122,8 @@ mod tests {
             "/admin/v1/passthrough_routes/{id}",
             "/admin/v1/guardrails",
             "/admin/v1/guardrails/{id}",
+            "/admin/v1/guardrail_attachments",
+            "/admin/v1/guardrail_attachments/{id}",
             "/admin/v1/cache_policies",
             "/admin/v1/cache_policies/{id}",
             "/admin/v1/observability_exporters",
@@ -4552,6 +5168,10 @@ mod tests {
             "TeamEntry",
             "RateLimitPolicy",
             "RateLimitPolicyEntry",
+            "Guardrail",
+            "GuardrailEntry",
+            "GuardrailAttachment",
+            "GuardrailAttachmentEntry",
             "ApiKeyCreateRequest",
             "ApiKeyCreatedResponse",
             "ModelCost",
@@ -4605,6 +5225,8 @@ mod tests {
             "/admin/v1/passthrough_routes/{id}",
             "/admin/v1/guardrails",
             "/admin/v1/guardrails/{id}",
+            "/admin/v1/guardrail_attachments",
+            "/admin/v1/guardrail_attachments/{id}",
             "/admin/v1/cache_policies",
             "/admin/v1/cache_policies/{id}",
             "/admin/v1/observability_exporters",
@@ -4645,6 +5267,12 @@ mod tests {
             ("/admin/v1/rate_limit_policies", "post"),
             ("/admin/v1/rate_limit_policies/{id}", "put"),
             ("/admin/v1/rate_limit_policies/{id}", "delete"),
+            ("/admin/v1/guardrails", "post"),
+            ("/admin/v1/guardrails/{id}", "put"),
+            ("/admin/v1/guardrails/{id}", "delete"),
+            ("/admin/v1/guardrail_attachments", "post"),
+            ("/admin/v1/guardrail_attachments/{id}", "put"),
+            ("/admin/v1/guardrail_attachments/{id}", "delete"),
         ];
         for (path, method) in write_ops {
             assert!(
@@ -4680,8 +5308,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(paths.len(), 31, "OpenAPI path count");
-        assert_eq!(op_count, 47, "OpenAPI operation count");
+        assert_eq!(paths.len(), 33, "OpenAPI path count");
+        assert_eq!(op_count, 55, "OpenAPI operation count");
 
         // Schema prose must not resurrect the write lifecycle either:
         // every documented `revision` field describes the read-side

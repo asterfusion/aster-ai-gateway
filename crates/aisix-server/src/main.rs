@@ -82,8 +82,7 @@ mod proxy_protocol;
 mod telemetry;
 
 use aisix_admin::{
-    file_write_backend, AdminState, ConfigStore, EtcdConfigStore, FileManagedStore,
-    UnsupportedWriteBackend,
+    AdminState, ConfigStore, EtcdConfigStore, FileManagedStore, UnsupportedWriteBackend,
 };
 use aisix_cache::{Cache, MemoryCache};
 use aisix_core::models::Adapter;
@@ -1241,6 +1240,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // `None` so a `docker run -e AISIX_BEDROCK_ENDPOINT_URL=`
     // doesn't accidentally redirect Bedrock calls into thin air.
     let bedrock_endpoint_url = cfg.bedrock_endpoint_url.clone().filter(|s| !s.is_empty());
+    let mut guardrail_embedder = aisix_guardrails::GuardrailEmbedderSlot::none();
     let mut proxy_state = ProxyState::with_components(
         snapshot_handle.clone(),
         hub.clone(),
@@ -1249,9 +1249,10 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         cache.clone(),
         &cfg.proxy,
         |embedder| {
+            guardrail_embedder = embedder.clone();
             aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
                 snapshot_handle.clone(),
-                bedrock_endpoint_url,
+                bedrock_endpoint_url.clone(),
                 Some(metrics.clone()),
                 embedder,
                 Some(config_status.clone()),
@@ -1476,11 +1477,11 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // requests in-process without an extra network hop.
             .with_proxy_router(proxy_router.clone());
         if let (Some(path), Some(reloader)) = (&file_source_path, file_reloader.clone()) {
-            admin_state = admin_state.with_write_backend(file_write_backend(
-                path,
-                snapshot_handle.clone(),
-                Some(reloader),
-            ));
+            let backend = aisix_admin::FileWriteBackend::new(path, snapshot_handle.clone())
+                .with_reloader(reloader)
+                .with_guardrail_embedder(guardrail_embedder.clone())
+                .with_bedrock_endpoint_url(bedrock_endpoint_url.clone());
+            admin_state = admin_state.with_write_backend(std::sync::Arc::new(backend));
         } else {
             admin_state = admin_state.with_write_backend(std::sync::Arc::new(
                 UnsupportedWriteBackend {

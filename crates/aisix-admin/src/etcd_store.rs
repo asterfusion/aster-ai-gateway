@@ -19,6 +19,7 @@
 //! Production wires this in `aisix-server`'s bootstrap; tests that want
 //! deterministic behaviour continue to use [`crate::InMemoryStore`].
 
+use aisix_core::models::GuardrailAttachment;
 use aisix_core::resource::ResourceEntry;
 use aisix_core::{
     A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
@@ -38,6 +39,7 @@ pub const MODELS_SUBKEY: &str = "models";
 pub const APIKEYS_SUBKEY: &str = "api_keys";
 pub const PROVIDER_KEYS_SUBKEY: &str = "provider_keys";
 pub const GUARDRAILS_SUBKEY: &str = "guardrails";
+pub const GUARDRAIL_ATTACHMENTS_SUBKEY: &str = "guardrail_attachments";
 pub const CACHE_POLICIES_SUBKEY: &str = "cache_policies";
 pub const OBSERVABILITY_EXPORTERS_SUBKEY: &str = "observability_exporters";
 pub const MCP_SERVERS_SUBKEY: &str = "mcp_servers";
@@ -280,6 +282,28 @@ impl ConfigStore for EtcdConfigStore {
     async fn list_guardrails(&self) -> Result<Vec<ResourceEntry<Guardrail>>, StoreError> {
         Ok(self
             .list_range::<Guardrail>(GUARDRAILS_SUBKEY)
+            .await?
+            .into_iter()
+            .map(|(id, v, rev)| ResourceEntry::new(id, v, rev))
+            .collect())
+    }
+
+    async fn get_guardrail_attachment(
+        &self,
+        id: &str,
+    ) -> Result<Option<ResourceEntry<GuardrailAttachment>>, StoreError> {
+        let key = self.key_for(GUARDRAIL_ATTACHMENTS_SUBKEY, id);
+        Ok(self
+            .get_one::<GuardrailAttachment>(&key)
+            .await?
+            .map(|(v, rev)| ResourceEntry::new(id, v, rev)))
+    }
+
+    async fn list_guardrail_attachments(
+        &self,
+    ) -> Result<Vec<ResourceEntry<GuardrailAttachment>>, StoreError> {
+        Ok(self
+            .list_range::<GuardrailAttachment>(GUARDRAIL_ATTACHMENTS_SUBKEY)
             .await?
             .into_iter()
             .map(|(id, v, rev)| ResourceEntry::new(id, v, rev))

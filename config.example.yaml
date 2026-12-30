@@ -67,8 +67,9 @@ etcd:
 # models, API keys, guardrails, MCP servers, A2A agents, cache policies,
 # observability exporters, rate-limit policies) is loaded from this one
 # YAML file at boot and re-read on SIGHUP; the `etcd` section above must
-# then be removed (the two sources are mutually exclusive), and the
-# admin listener serves the resource endpoints read-only. Validate a
+# then be removed (the two sources are mutually exclusive). When the
+# admin listener is enabled in file mode, supported Admin write routes
+# persist changes back to this file and hot-reload the snapshot. Validate a
 # file without booting via `aisix validate --resources <file>`.
 # resources_file: "/etc/aisix/resources.yaml"
 
@@ -198,9 +199,9 @@ proxy:
   # startup.
   # expose_debug_headers: false
 
-# Admin listener — read-only resource surface, OpenAPI reference, and
-# playground. Resources are managed declaratively (resources_file or
-# direct etcd writes), not through this listener.
+# Admin listener — resource management surface (file-mode CRUD for
+# supported resources; read-only in etcd mode), OpenAPI reference, and
+# playground.
 admin:
   addr: "127.0.0.1:3001"
   admin_keys:

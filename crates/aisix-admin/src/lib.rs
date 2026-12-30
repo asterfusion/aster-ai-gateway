@@ -10,8 +10,9 @@
 //! identical in standalone and managed mode.
 //!
 //! Admin-key protected routes. Standalone file mode accepts writes for
-//! `provider_keys`, `models`, `teams`, `api_keys`, and
-//! `rate_limit_policies`; etcd mode answers writes with 409.
+//! `provider_keys`, `models`, `teams`, `api_keys`,
+//! `rate_limit_policies`, `guardrails`, and `guardrail_attachments`;
+//! etcd mode answers writes with 409.
 //! - `GET/POST /admin/v1/models`, `GET/PUT/DELETE /admin/v1/models/:id`
 //! - `GET/POST /admin/v1/api_keys`, `GET/PUT/DELETE /admin/v1/api_keys/:id`,
 //!   `POST /admin/v1/api_keys/:id/rotate`
@@ -20,7 +21,9 @@
 //!   `GET/POST /admin/v1/teams/:id/api_keys`
 //! - `GET/POST /admin/v1/rate_limit_policies`,
 //!   `GET/PUT/DELETE /admin/v1/rate_limit_policies/:id`
-//! - `GET /admin/v1/guardrails` and `GET /admin/v1/guardrails/:id`
+//! - `GET/POST /admin/v1/guardrails`, `GET/PUT/DELETE /admin/v1/guardrails/:id`
+//! - `GET/POST /admin/v1/guardrail_attachments`,
+//!   `GET/PUT/DELETE /admin/v1/guardrail_attachments/:id`
 //! - `GET /admin/v1/cache_policies` and `GET /admin/v1/cache_policies/:id`
 //! - `GET /admin/v1/observability_exporters` and
 //!   `GET /admin/v1/observability_exporters/:id`
@@ -48,6 +51,7 @@ mod error;
 pub mod etcd_store;
 pub mod file_store;
 pub mod file_write_backend;
+mod guardrail_attachments_handlers;
 mod guardrails_handlers;
 mod health_handler;
 mod mcp_servers_handlers;
@@ -214,11 +218,25 @@ pub fn build_router(state: AdminState) -> Router {
         )
         .route(
             "/admin/v1/guardrails",
-            get(guardrails_handlers::list_guardrails),
+            get(guardrails_handlers::list_guardrails)
+                .post(guardrails_handlers::create_guardrail),
         )
         .route(
             "/admin/v1/guardrails/:id",
-            get(guardrails_handlers::get_guardrail),
+            get(guardrails_handlers::get_guardrail)
+                .put(guardrails_handlers::update_guardrail)
+                .delete(guardrails_handlers::delete_guardrail),
+        )
+        .route(
+            "/admin/v1/guardrail_attachments",
+            get(guardrail_attachments_handlers::list_guardrail_attachments)
+                .post(guardrail_attachments_handlers::create_guardrail_attachment),
+        )
+        .route(
+            "/admin/v1/guardrail_attachments/:id",
+            get(guardrail_attachments_handlers::get_guardrail_attachment)
+                .put(guardrail_attachments_handlers::update_guardrail_attachment)
+                .delete(guardrail_attachments_handlers::delete_guardrail_attachment),
         )
         .route(
             "/admin/v1/cache_policies",
@@ -550,6 +568,7 @@ async fn readyz(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_core::models::GuardrailAttachment;
     use aisix_core::snapshot::SnapshotHandle;
     use aisix_core::{AdminConfig, AisixSnapshot};
     use axum::body::{to_bytes, Body};
@@ -1131,6 +1150,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_models_store_failure_never_leaks_backend_detail() {
+        use aisix_core::models::GuardrailAttachment;
         use aisix_core::resource::ResourceEntry;
         use aisix_core::{
             A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
@@ -1166,6 +1186,7 @@ mod tests {
             { ApiKey, get_apikey, list_apikeys }
             { ProviderKey, get_provider_key, list_provider_keys }
             { Guardrail, get_guardrail, list_guardrails }
+            { GuardrailAttachment, get_guardrail_attachment, list_guardrail_attachments }
             { CachePolicy, get_cache_policy, list_cache_policies }
             { ObservabilityExporter, get_observability_exporter, list_observability_exporters }
             { McpServer, get_mcp_server, list_mcp_servers }
@@ -1243,6 +1264,7 @@ mod tests {
             { ApiKey, get_apikey, list_apikeys }
             { ProviderKey, get_provider_key, list_provider_keys }
             { Guardrail, get_guardrail, list_guardrails }
+            { GuardrailAttachment, get_guardrail_attachment, list_guardrail_attachments }
             { CachePolicy, get_cache_policy, list_cache_policies }
             { ObservabilityExporter, get_observability_exporter, list_observability_exporters }
             { McpServer, get_mcp_server, list_mcp_servers }
@@ -1689,6 +1711,32 @@ mod tests {
                 Some(json!({"display_name": "p", "api_key": "k"})),
             ),
             ("POST", "/admin/v1/teams", Some(json!({"name": "t"}))),
+            (
+                "POST",
+                "/admin/v1/guardrails",
+                Some(json!({"name": "g", "kind": "keyword", "patterns": []})),
+            ),
+            (
+                "PUT",
+                "/admin/v1/guardrails/some-id",
+                Some(json!({"name": "g", "kind": "keyword", "patterns": []})),
+            ),
+            ("DELETE", "/admin/v1/guardrails/some-id", None),
+            (
+                "POST",
+                "/admin/v1/guardrail_attachments",
+                Some(
+                    json!({"guardrail_id": "g", "scope_type": "env", "scope_id": null, "priority": 0}),
+                ),
+            ),
+            (
+                "PUT",
+                "/admin/v1/guardrail_attachments/some-id",
+                Some(
+                    json!({"guardrail_id": "g", "scope_type": "env", "scope_id": null, "priority": 0}),
+                ),
+            ),
+            ("DELETE", "/admin/v1/guardrail_attachments/some-id", None),
         ] {
             let app = build_router(build_state());
             let resp = run(app, auth_req(method, uri, body)).await;
@@ -1700,8 +1748,8 @@ mod tests {
         }
 
         for (method, uri) in [
-            ("POST", "/admin/v1/guardrails"),
-            ("PUT", "/admin/v1/guardrails/some-id"),
+            ("POST", "/admin/v1/mcp_servers"),
+            ("PUT", "/admin/v1/mcp_servers/some-id"),
             ("DELETE", "/admin/v1/mcp_servers/some-id"),
         ] {
             let app = build_router(build_state());
