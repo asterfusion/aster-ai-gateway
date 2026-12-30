@@ -11,6 +11,7 @@ description = "aisix: Admin API + Playground + OpenAPI"
 [dependencies]
 aisix-core = { path = "../aisix-core" }
 aisix-etcd = { path = "../aisix-etcd" }
+aisix-guardrails = { path = "../aisix-guardrails", default-features = false }
 aisix-proxy = { path = "../aisix-proxy" }
 tokio.workspace = true
 axum.workspace = true

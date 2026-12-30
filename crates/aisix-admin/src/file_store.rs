@@ -10,6 +10,7 @@
 //! ever answers gets and lists. Resources change by editing the file
 //! and sending SIGHUP.
 
+use aisix_core::models::GuardrailAttachment;
 use aisix_core::resource::Resource;
 use aisix_core::resource::ResourceEntry;
 use aisix_core::snapshot::{ResourceTable, SnapshotHandle};
@@ -74,6 +75,7 @@ impl_file_managed_store! {
     { ApiKey, apikeys, get_apikey, list_apikeys }
     { ProviderKey, provider_keys, get_provider_key, list_provider_keys }
     { Guardrail, guardrails, get_guardrail, list_guardrails }
+    { GuardrailAttachment, guardrail_attachments, get_guardrail_attachment, list_guardrail_attachments }
     { CachePolicy, cache_policies, get_cache_policy, list_cache_policies }
     { ObservabilityExporter, observability_exporters, get_observability_exporter, list_observability_exporters }
     { McpServer, mcp_servers, get_mcp_server, list_mcp_servers }

@@ -4,6 +4,8 @@
 //! resource change. The only production implementation in this phase is
 //! [`crate::file_write_backend::FileWriteBackend`].
 
+use std::collections::HashMap;
+
 use aisix_core::AisixSnapshot;
 use serde_json::Value;
 
@@ -21,6 +23,26 @@ pub enum ResourceChange {
     Delete {
         kind: &'static str,
         id: String,
+    },
+    PutGuardrail {
+        id: String,
+        value: Value,
+        create: bool,
+        if_match: Option<String>,
+    },
+    DeleteGuardrail {
+        id: String,
+        if_match: Option<String>,
+    },
+    PutGuardrailAttachment {
+        id: String,
+        value: Value,
+        create: bool,
+        if_match: Option<String>,
+    },
+    DeleteGuardrailAttachment {
+        id: String,
+        if_match: Option<String>,
     },
 }
 
@@ -41,6 +63,16 @@ pub trait AdminWriteBackend: Send + Sync + 'static {
     /// holds the on-disk form (`${VAR}` or a literal secret).
     fn raw_provider_api_key(&self, _id: &str) -> Option<String> {
         None
+    }
+
+    /// Uninterpolated on-disk guardrail documents keyed by id, read in one pass.
+    fn raw_guardrails_map(&self) -> Option<HashMap<String, Value>> {
+        None
+    }
+
+    /// Uninterpolated on-disk guardrail document for one id.
+    fn raw_guardrail(&self, id: &str) -> Option<Value> {
+        self.raw_guardrails_map()?.remove(id)
     }
 }
 
@@ -75,5 +107,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AdminError::Conflict(_)));
         assert!(backend.raw_provider_api_key("pk").is_none());
+        assert!(backend.raw_guardrails_map().is_none());
+        assert!(backend.raw_guardrail("g").is_none());
     }
 }

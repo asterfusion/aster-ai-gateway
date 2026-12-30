@@ -7,6 +7,7 @@
 //! tests use [`InMemoryStore`], which keeps `#[cfg(test)]` inherent
 //! write methods for seeding.
 
+use aisix_core::models::GuardrailAttachment;
 use aisix_core::resource::ResourceEntry;
 use aisix_core::{
     A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
@@ -40,6 +41,13 @@ pub trait ConfigStore: Send + Sync + 'static {
     async fn get_guardrail(&self, id: &str)
         -> Result<Option<ResourceEntry<Guardrail>>, StoreError>;
     async fn list_guardrails(&self) -> Result<Vec<ResourceEntry<Guardrail>>, StoreError>;
+    async fn get_guardrail_attachment(
+        &self,
+        id: &str,
+    ) -> Result<Option<ResourceEntry<GuardrailAttachment>>, StoreError>;
+    async fn list_guardrail_attachments(
+        &self,
+    ) -> Result<Vec<ResourceEntry<GuardrailAttachment>>, StoreError>;
 
     async fn get_cache_policy(
         &self,
@@ -92,6 +100,7 @@ pub struct InMemoryStore {
     apikeys: DashMap<String, ResourceEntry<ApiKey>>,
     provider_keys: DashMap<String, ResourceEntry<ProviderKey>>,
     guardrails: DashMap<String, ResourceEntry<Guardrail>>,
+    guardrail_attachments: DashMap<String, ResourceEntry<GuardrailAttachment>>,
     cache_policies: DashMap<String, ResourceEntry<CachePolicy>>,
     observability_exporters: DashMap<String, ResourceEntry<ObservabilityExporter>>,
     mcp_servers: DashMap<String, ResourceEntry<McpServer>>,
@@ -145,6 +154,23 @@ impl ConfigStore for InMemoryStore {
 
     async fn list_guardrails(&self) -> Result<Vec<ResourceEntry<Guardrail>>, StoreError> {
         Ok(self.guardrails.iter().map(|r| r.clone()).collect())
+    }
+
+    async fn get_guardrail_attachment(
+        &self,
+        id: &str,
+    ) -> Result<Option<ResourceEntry<GuardrailAttachment>>, StoreError> {
+        Ok(self.guardrail_attachments.get(id).map(|r| r.clone()))
+    }
+
+    async fn list_guardrail_attachments(
+        &self,
+    ) -> Result<Vec<ResourceEntry<GuardrailAttachment>>, StoreError> {
+        Ok(self
+            .guardrail_attachments
+            .iter()
+            .map(|r| r.clone())
+            .collect())
     }
 
     async fn get_cache_policy(

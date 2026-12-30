@@ -204,10 +204,10 @@ Covered by 183 end-to-end scenario files (496 cases) that run against real gatew
   `SIGHUP` reloads it.
 - **Operational endpoints** — `/livez` and `/readyz` on the proxy listener; `/status/config`,
   `/status/ready`, `/status/models`, and Prometheus `/metrics` on a dedicated metrics
-  listener (`:9090`). The admin listener (`:3001`) additionally serves a **read-only**
-  resource surface, OpenAPI 3 with a Scalar UI, and a playground. Resources are managed
-  declaratively — through the `resources_file` (reloaded on SIGHUP) or direct etcd
-  writes — not through the admin listener; its former write endpoints were removed.
+  listener (`:9090`). The admin listener (`:3001`) additionally serves an Admin API
+  (with file-mode CRUD for provider keys, models, teams, API keys, rate-limit policies,
+  guardrails, and guardrail attachments; read-only in etcd mode), OpenAPI 3 with a
+  Scalar UI, and a playground. See [`docs/admin-guardrails-api.md`](docs/admin-guardrails-api.md).
 
 ## 🔌 Supported providers
 
@@ -290,7 +290,7 @@ crates/
 ├── aisix-etcd           Config providers (etcd, resources.yaml) + watch supervisor
 ├── aisix-gateway        Hub & bridge, SSE parser, provider trait
 ├── aisix-proxy          /v1/*, /mcp, /a2a handlers, routing, middleware
-├── aisix-admin          Read-only resource surface + playground + OpenAPI
+├── aisix-admin          Admin API (file-mode CRUD + read surface) + playground + OpenAPI
 ├── aisix-provider-*     openai · anthropic · azure-openai · bedrock · vertex
 ├── aisix-mcp            MCP gateway — server registry, tool ACL, transports
 ├── aisix-a2a            A2A agent gateway — agent cards, JSON-RPC bridge
