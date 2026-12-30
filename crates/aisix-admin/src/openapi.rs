@@ -3949,61 +3949,10 @@ pub(crate) fn merged_openapi() -> &'static str {
         add_missing_property_descriptions(&mut doc);
         add_schema_defaults(&mut doc);
         add_schema_examples(&mut doc);
-        document_former_apikeys_paths(&mut doc);
         wrap_ref_siblings_for_redoc(&mut doc);
 
         serde_json::to_string(&doc).expect("merged OpenAPI must serialise")
     })
-}
-
-/// The caller API key operations are served at both the canonical
-/// `/admin/v1/api_keys` paths and the former `/admin/v1/apikeys` spelling
-/// (same handlers — see `build_router`). The base document describes the
-/// canonical paths; mirror each one onto the former path so the published
-/// reference matches the router exactly, without a second hand-maintained
-/// copy that could drift.
-fn document_former_apikeys_paths(doc: &mut Value) {
-    const PATH_PAIRS: &[(&str, &str)] = &[
-        ("/admin/v1/api_keys", "/admin/v1/apikeys"),
-        ("/admin/v1/api_keys/{id}", "/admin/v1/apikeys/{id}"),
-        (
-            "/admin/v1/api_keys/{id}/rotate",
-            "/admin/v1/apikeys/{id}/rotate",
-        ),
-    ];
-    for (canonical, former) in PATH_PAIRS {
-        let mut item = doc["paths"][*canonical].clone();
-        assert!(
-            item.is_object(),
-            "canonical path {canonical} must be documented"
-        );
-        if let Some(ops) = item.as_object_mut() {
-            for (method, op) in ops.iter_mut() {
-                if !matches!(method.as_str(), "get" | "post" | "put" | "delete") {
-                    continue;
-                }
-                let Some(op) = op.as_object_mut() else {
-                    continue;
-                };
-                if let Some(Value::String(summary)) = op.get_mut("summary") {
-                    summary.push_str(" (alternate path)");
-                }
-                let note = format!(
-                    "Alternate spelling of `{canonical}`. \
-                     Requests and responses are identical on both paths."
-                );
-                match op.get_mut("description") {
-                    Some(Value::String(description)) => {
-                        *description = format!("{note} {description}");
-                    }
-                    _ => {
-                        op.insert("description".to_string(), Value::String(note));
-                    }
-                }
-            }
-        }
-        doc["paths"][*former] = item;
-    }
 }
 
 fn add_schema_examples(doc: &mut Value) {
@@ -4544,9 +4493,6 @@ mod tests {
             "/admin/v1/api_keys",
             "/admin/v1/api_keys/{id}",
             "/admin/v1/api_keys/{id}/rotate",
-            "/admin/v1/apikeys",
-            "/admin/v1/apikeys/{id}",
-            "/admin/v1/apikeys/{id}/rotate",
             "/admin/v1/provider_keys",
             "/admin/v1/provider_keys/{id}",
             "/admin/v1/teams",
@@ -4644,9 +4590,6 @@ mod tests {
             "/admin/v1/api_keys",
             "/admin/v1/api_keys/{id}",
             "/admin/v1/api_keys/{id}/rotate",
-            "/admin/v1/apikeys",
-            "/admin/v1/apikeys/{id}",
-            "/admin/v1/apikeys/{id}/rotate",
             "/admin/v1/provider_keys",
             "/admin/v1/provider_keys/{id}",
             "/admin/v1/teams",
@@ -4699,10 +4642,6 @@ mod tests {
             ("/admin/v1/api_keys/{id}", "put"),
             ("/admin/v1/api_keys/{id}", "delete"),
             ("/admin/v1/api_keys/{id}/rotate", "post"),
-            ("/admin/v1/apikeys", "post"),
-            ("/admin/v1/apikeys/{id}", "put"),
-            ("/admin/v1/apikeys/{id}", "delete"),
-            ("/admin/v1/apikeys/{id}/rotate", "post"),
             ("/admin/v1/rate_limit_policies", "post"),
             ("/admin/v1/rate_limit_policies/{id}", "put"),
             ("/admin/v1/rate_limit_policies/{id}", "delete"),
@@ -4741,8 +4680,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(paths.len(), 34, "OpenAPI path count");
-        assert_eq!(op_count, 53, "OpenAPI operation count");
+        assert_eq!(paths.len(), 31, "OpenAPI path count");
+        assert_eq!(op_count, 47, "OpenAPI operation count");
 
         // Schema prose must not resurrect the write lifecycle either:
         // every documented `revision` field describes the read-side
