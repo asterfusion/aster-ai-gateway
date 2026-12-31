@@ -926,7 +926,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Provider Keys"
         ],
-        "description": "List all configured provider key resources. `api_key` is masked as `***` unless the stored value is a `${VAR}` reference."
+        "description": "List all configured provider key resources. `api_key` is masked as `***` unless the stored value is a `${VAR}` or `$secret://` reference."
       },
       "post": {
         "summary": "Create Provider Key",
@@ -1067,7 +1067,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Provider Keys"
         ],
-        "description": "Get a provider key by ID. `api_key` is masked as `***` unless the stored value is a `${VAR}` reference."
+        "description": "Get a provider key by ID. `api_key` is masked as `***` unless the stored value is a `${VAR}` or `$secret://` reference."
       },
       "put": {
         "summary": "Replace Provider Key",
@@ -1571,7 +1571,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Guardrails"
         ],
-        "description": "List all configured guardrail resources. Credential fields are redacted as `***` unless stored as a single `${VAR}` reference."
+        "description": "List all configured guardrail resources. Credential fields are redacted as `***` unless stored as a single `${VAR}` or `$secret://` reference."
       },
       "post": {
         "summary": "Create Guardrail",
@@ -1704,7 +1704,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Guardrails"
         ],
-        "description": "Get a guardrail resource by ID with an `ETag` header. Credential fields are redacted as `***` unless stored as a single `${VAR}` reference."
+        "description": "Get a guardrail resource by ID with an `ETag` header. Credential fields are redacted as `***` unless stored as a single `${VAR}` or `$secret://` reference."
       },
       "put": {
         "summary": "Replace Guardrail",
@@ -3961,7 +3961,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           },
           "value": {
             "$ref": "#/components/schemas/Guardrail",
-            "description": "Stored guardrail configuration with credential fields redacted as `***` unless stored as a single `${VAR}` reference."
+            "description": "Stored guardrail configuration with credential fields redacted as `***` unless stored as a single `${VAR}` or `$secret://` reference."
           },
           "revision": {
             "type": "integer",
@@ -4339,7 +4339,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
             "$ref": "#/components/schemas/ProviderKey"
           }
         ],
-        "description": "Provider key as returned by GET: `api_key` is `***` unless it is a `${VAR}` reference."
+        "description": "Provider key as returned by GET: `api_key` is `***` unless it is a `${VAR}` or `$secret://` reference."
       }
     }
   },

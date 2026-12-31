@@ -1030,3 +1030,184 @@ async fn concurrency_dangling_attachment_and_auth_checks() {
     .await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn guardrail_crud_returns_and_preserves_secret_store_refs() {
+    let seeded_id = "00000000-0000-4000-8000-000000000201";
+    let seeded = format!(
+        concat!(
+            "{}",
+            "guardrails:\n",
+            "  - id: {}\n",
+            "    name: seeded-lakera\n",
+            "    kind: lakera\n",
+            "    api_key: \"$secret://file/seeded\"\n"
+        ),
+        seed_yaml(),
+        seeded_id
+    );
+    let fx = Fixture::with_yaml(&seeded);
+    let stored = |id: &str| {
+        fx.state
+            .write_backend
+            .as_ref()
+            .unwrap()
+            .raw_guardrail(id)
+            .unwrap()
+    };
+
+    fn map_secrets(value: &Value, secrets: &[&str], to: &str) -> Value {
+        match value {
+            Value::String(s) if secrets.contains(&s.as_str()) => Value::String(to.to_string()),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| map_secrets(v, secrets, to)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), map_secrets(v, secrets, to)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn check(doc: &Value, original: &Value, secrets: &[&str], expected: &str, ctx: &str) {
+        match original {
+            Value::String(s) if secrets.contains(&s.as_str()) => {
+                assert_eq!(doc, expected, "{ctx}");
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    check(&doc[k], v, secrets, expected, ctx);
+                }
+            }
+            Value::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    check(&doc[i], v, secrets, expected, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut count = 0;
+    for (label, payload, mut secrets) in all_13_kinds_payloads() {
+        // Bedrock external_id does not accept secret store references; keep it
+        // literal to cover a literal credential beside referenced ones.
+        secrets.retain(|s| !matches!(*s, "PLACEHOLDER_EXTERNAL_ID" | "PLACEHOLDER_DEFAULT_EXT"));
+
+        if secrets.is_empty() {
+            continue;
+        }
+        count += 1;
+        let with = |secret: &str| map_secrets(&payload, &secrets, secret);
+        let (status, _, created) = send(
+            &fx.state,
+            auth_req(
+                "POST",
+                "/admin/v1/guardrails",
+                Some(with("$secret://file/guardrail")),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{label}: {created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let uri = format!("/admin/v1/guardrails/{id}");
+        check(
+            &created["value"],
+            &payload,
+            &secrets,
+            "$secret://file/guardrail",
+            label,
+        );
+        check(
+            &stored(&id),
+            &payload,
+            &secrets,
+            "$secret://file/guardrail",
+            label,
+        );
+
+        for (sent, expected_stored, expected_shown) in [
+            (
+                "$secret://file/team/other",
+                "$secret://file/team/other",
+                "$secret://file/team/other",
+            ),
+            (
+                "***",
+                "$secret://file/team/other",
+                "$secret://file/team/other",
+            ),
+            (
+                "PLACEHOLDER_LITERAL_VALUE",
+                "PLACEHOLDER_LITERAL_VALUE",
+                "***",
+            ),
+            ("***", "PLACEHOLDER_LITERAL_VALUE", "***"),
+            (
+                "$secret://file/guardrail",
+                "$secret://file/guardrail",
+                "$secret://file/guardrail",
+            ),
+        ] {
+            let ctx = format!("{label}: PUT {sent}");
+            let (status, _, updated) =
+                send(&fx.state, auth_req("PUT", &uri, Some(with(sent)))).await;
+            assert_eq!(status, StatusCode::OK, "{ctx}: {updated}");
+            check(&updated["value"], &payload, &secrets, expected_shown, &ctx);
+            check(&stored(&id), &payload, &secrets, expected_stored, &ctx);
+
+            let (status, _, got) = send(&fx.state, auth_req("GET", &uri, None)).await;
+            assert_eq!(status, StatusCode::OK, "{ctx}: {got}");
+            check(&got["value"], &payload, &secrets, expected_shown, &ctx);
+        }
+    }
+    assert!(count >= 5, "only {count} guardrail kinds with secrets");
+
+    let (status, _, listed) = send(&fx.state, auth_req("GET", "/admin/v1/guardrails", None)).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let seeded = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == seeded_id)
+        .unwrap();
+    assert_eq!(seeded["value"]["api_key"], "$secret://file/seeded");
+}
+
+#[tokio::test]
+async fn guardrail_vault_secret_refs_with_keys_are_returned_verbatim() {
+    let yaml = format!(
+        "{}{}",
+        seed_yaml(),
+        r#"secret_stores:
+  - id: 00000000-0000-4000-8000-000000000202
+    name: vault
+    type: vault
+    vault: {address: "https://vault:8200", auth: {type: token, token: "$secret://file/token"}}
+"#
+    );
+    let fx = Fixture::with_yaml(&yaml);
+    let reference = "$secret://vault/team/guardrail#key";
+    let (status, _, created) = send(
+        &fx.state,
+        auth_req(
+            "POST",
+            "/admin/v1/guardrails",
+            Some(json!({"name": "vault-lakera", "kind": "lakera", "api_key": reference})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["value"]["api_key"], reference);
+    let id = created["id"].as_str().unwrap();
+    let stored = fx
+        .state
+        .write_backend
+        .as_ref()
+        .unwrap()
+        .raw_guardrail(id)
+        .unwrap();
+    assert_eq!(stored["api_key"], reference);
+}

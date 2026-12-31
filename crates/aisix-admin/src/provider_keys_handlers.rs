@@ -1,6 +1,6 @@
 //! Handlers for `/admin/v1/provider_keys`: list, get, create, replace,
 //! and delete. GET responses mask `api_key` unless the on-disk value is
-//! a `${VAR}` reference.
+//! a `${VAR}` or `$secret://<store>/<name>[#<key>]` reference.
 
 use aisix_core::models::validate_provider_key;
 use aisix_core::resource::ResourceEntry;
