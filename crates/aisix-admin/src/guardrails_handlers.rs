@@ -203,7 +203,7 @@ pub(crate) fn normalize_guardrail_put_body(value: &mut Value) {
     let Some(obj) = value.as_object_mut() else {
         return;
     };
-    obj.remove("id");
+    obj.shift_remove("id");
     let kind = obj
         .get("kind")
         .and_then(Value::as_str)
@@ -214,7 +214,7 @@ pub(crate) fn normalize_guardrail_put_body(value: &mut Value) {
         "aliyun_text_moderation" | "aliyun_ai_guardrail" | "lakera" | "openai_moderation"
     ) && matches!(obj.get("endpoint"), Some(Value::Null))
     {
-        obj.remove("endpoint");
+        obj.shift_remove("endpoint");
     }
     if kind == "semantic" {
         let has_id = obj
@@ -223,7 +223,7 @@ pub(crate) fn normalize_guardrail_put_body(value: &mut Value) {
             .is_some_and(|s| !s.is_empty());
         let empty_name = obj.get("embedding_model").and_then(Value::as_str) == Some("");
         if has_id && empty_name {
-            obj.remove("embedding_model");
+            obj.shift_remove("embedding_model");
         }
     }
 }

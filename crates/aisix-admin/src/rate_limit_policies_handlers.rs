@@ -115,7 +115,7 @@ pub async fn update_rate_limit_policy(
     check_if_match(&headers, &current.value)?;
     let mut value = parse_body(&body)?;
     if let Some(obj) = value.as_object_mut() {
-        obj.remove("id");
+        obj.shift_remove("id");
     }
     validate_policy(&state, &value)?;
     let applied = apply_put(&state, "rate_limit_policies", id.clone(), value, false).await?;

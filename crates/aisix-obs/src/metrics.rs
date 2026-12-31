@@ -12,7 +12,7 @@
 //!   response START for a streamed one; `aisix_request_e2e_latency_seconds`
 //!   is the series that is end-to-end on both. See `request_metrics`.
 //! - `aisix_ratelimit_rejections_total{scope,layer,policy_id}` — counter for
-//!   429 flows.
+//!   requests answered 429 by one of the gateway's own rate limits.
 //! - `aisix_tokens_consumed_total{provider,model}` — counter of
 //!   `usage.total_tokens` summed across completed calls. Streamed calls are
 //!   included: they contribute from the end-of-stream emit, not at response
@@ -31,10 +31,11 @@
 use crate::metric_labels::{LabelRecorder, LabelSelection};
 use crate::prometheus::Recorder as PrometheusRecorder;
 use crate::scrape::Scrape;
+use aho_corasick::AhoCorasick;
 use metrics_exporter_prometheus::{DistributionBuilder, Matcher};
 use std::collections::HashMap;
-use std::hash::Hasher;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -42,6 +43,9 @@ use std::time::Duration;
 /// Metric names (public so the admin `/metrics` handler and tests can
 /// refer to them without typo risk).
 pub const M_REQUESTS_TOTAL: &str = "aisix_requests_total";
+pub const M_HEADROOM_TOKENS_BEFORE_TOTAL: &str = "aisix_headroom_tokens_before_total";
+pub const M_HEADROOM_TOKENS_AFTER_TOTAL: &str = "aisix_headroom_tokens_after_total";
+pub const M_HEADROOM_TOKENS_SAVED_TOTAL: &str = "aisix_headroom_tokens_saved_total";
 pub const M_REQUEST_DURATION: &str = "aisix_request_duration_seconds";
 pub const M_RATELIMIT_REJECTIONS: &str = "aisix_ratelimit_rejections_total";
 pub const M_TOKENS_CONSUMED: &str = "aisix_tokens_consumed_total";
@@ -123,8 +127,9 @@ pub const M_LLM_TTFT: &str = "aisix_llm_time_to_first_token_seconds";
 /// client_type × model × token_type — per-key/team/user dimensions belong to
 /// the `aisix_llm_*_tokens_total` families (or UsageEvent/logs), never here.
 pub const M_LLM_TOKENS_BY_CLIENT_TOTAL: &str = "aisix_llm_tokens_by_client_total";
-/// Requests currently inside a handler, by `endpoint` and
-/// `inbound_protocol`.
+/// Requests in progress, by `endpoint` and `inbound_protocol`, from arrival
+/// until the response body is sent in full or the caller disconnects.
+/// `/v1/realtime` counts the handshake, not the session behind it.
 ///
 /// Deliberately carries NO `upstream_protocol` (AISIX-Cloud#1403). This
 /// gauge is a matched pair of edges — `InFlightGuard::new` increments on
@@ -374,6 +379,7 @@ pub const M_CACHE_SEMANTIC_EMBED_FAILURES_TOTAL: &str =
 /// The in-process store cannot fail today; shared (redis) stores can.
 pub const M_CACHE_SEMANTIC_STORE_FAILURES_TOTAL: &str = "aisix_cache_semantic_store_failures_total";
 pub const M_OTLP_FANOUT_DROPS_TOTAL: &str = "aisix_otlp_fanout_drops_total";
+pub const M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL: &str = "aisix_otlp_fanout_content_omitted_total";
 pub const M_OTLP_FANOUT_FAILURES_TOTAL: &str = "aisix_otlp_fanout_failures_total";
 /// AISIX-Cloud#1011: SLO-grade latency distributions as REAL bucketed
 /// histograms (`_bucket{le=…}`), aggregatable across DP instances with
@@ -601,6 +607,10 @@ pub const M_COMPONENT_BYTES: &str = "aisix_component_bytes";
 /// Heap profiles taken, by `trigger` (`auto` for a memory threshold,
 /// `manual` for `GET /debug/pprof/heap`) and `result` (`ok`, `error`).
 pub const M_HEAP_PROFILE_DUMPS_TOTAL: &str = "aisix_heap_profile_dumps_total";
+/// Reads of secrets from external stores. `result` is `ok` or an error class.
+pub const M_SECRET_FETCHES_TOTAL: &str = "aisix_secret_fetches_total";
+/// Secret references whose last read gave no value, by store.
+pub const M_SECRET_REFERENCES_FAILING: &str = "aisix_secret_references_failing";
 
 /// Default bucket edges for [`M_REQUEST_E2E_LATENCY_SECONDS`], spanning the
 /// full client-perceived range: a millisecond-scale rejection or cache hit
@@ -759,8 +769,7 @@ struct MetricsInner {
     /// Process-unique id prefixed onto every worker-cache key, so
     /// thread-local entries minted for one instance's recorder can never
     /// serve another instance (parallel tests build many `Metrics`).
-    /// Pre-formatted once — per-emit `fmt::write` was a visible cost.
-    worker_key_prefix: String,
+    instance: u64,
     /// Constant `env_id` label for the SLO latency histograms — one DP
     /// process serves exactly one environment. `"unknown"` when the DP
     /// runs standalone (no control plane).
@@ -863,20 +872,18 @@ impl RetirableSeries {
 pub enum GaugeLiveness {
     /// It still describes the configuration exactly.
     Live,
-    /// Its resource exists but no longer matches — a rename or a rebind.
-    /// Retired, and kept watching: the same values can come back.
+    /// Its resource is gone or no longer matches: a deletion, a rename, a
+    /// rebind, a limit taken off.
     Stale,
-    /// Its resource is gone. Retired and forgotten.
-    Gone,
 }
 
-/// `true` is [`GaugeLiveness::Live`], `false` is [`GaugeLiveness::Gone`].
+/// `true` is [`GaugeLiveness::Live`], `false` is [`GaugeLiveness::Stale`].
 impl From<bool> for GaugeLiveness {
     fn from(live: bool) -> Self {
         if live {
             Self::Live
         } else {
-            Self::Gone
+            Self::Stale
         }
     }
 }
@@ -906,6 +913,8 @@ pub enum LiveGaugeSeries<'a> {
         /// look it up — see the emit site's note.
         model: &'a str,
         api_key_name: Option<&'a str>,
+        /// The tokens gauge, as opposed to the requests one.
+        tokens: bool,
     },
 }
 
@@ -924,25 +933,9 @@ struct ConfigLabelState {
 /// unforeseen unbounded dimension pinning memory in every worker.
 const WORKER_CACHE_CAPACITY: usize = 1024;
 
-/// Cap on the retirable-series registry — the process-wide count of
-/// distinct rendered series across the gauge families that can outlive
-/// what they name. One entry per METRIC, so an api key with a budget
-/// takes five.
-///
-/// The bound that makes one number safe for all of them is that every
-/// dimension is CONFIGURED: api keys, and models collapsed to the
-/// configured set by `usage_attr::metric_model_label`. A caller-shaped
-/// dimension would break it — the registry is shared, so one family able
-/// to mint entries per request would fill the cap and silently stop every
-/// other family from being tracked, which is exactly the failure this
-/// whole mechanism exists to prevent.
-const RETIRABLE_CAPACITY: usize = 65_536;
-
-/// Separator joining label values into a worker-cache key — a control
-/// byte that no bounded label vocabulary contains. A value that DOES
-/// contain it (nothing today) falls back to the uncached emit path
-/// rather than risk two label sets aliasing one key.
-const WORKER_KEY_SEP: char = '\u{1f}';
+/// Separator joining label values into the key of a retirable series — a
+/// control byte that no bounded label vocabulary contains.
+const RETIRABLE_KEY_SEP: char = '\u{1f}';
 
 /// The per-request series handles every request-shaped emit resolves
 /// through. Each field registers lazily on first use so the proxy-only
@@ -987,58 +980,35 @@ struct UsageSeriesHandles {
 // is the whole trick.
 //
 // Correctness properties:
-// - Keys are `instance id \x1f site \x1f label values…`, so two `Metrics`
-//   instances on one thread (parallel tests) can never serve each other's
-//   recorder, and one site's entries can never answer another site.
-// - Values never alias: label values are joined with a control byte no
-//   bounded label vocabulary contains, and a value that does contain it
-//   falls back to the uncached emit instead of being cached.
+// - Keys are the instance id, the site and the label values, so two
+//   `Metrics` instances on one thread (parallel tests) can never serve each
+//   other's recorder, and one site's entries can never answer another site.
+// - Values never alias, whatever they contain: each is written behind its
+//   length.
 // - Eviction only drops OUR reference. The series and its value live in
 //   the recorder's registry; re-registering the same labels returns a
 //   handle to the SAME storage, so counts continue exactly where they
 //   left off.
 
-/// FNV-1a, hand-rolled: three instructions per byte, no dependency, and
-/// no DoS surface — every byte hashed here is operator-bounded config
-/// vocabulary, never attacker-chosen cardinality (#451 keeps raw client
-/// strings out of label values by contract).
-struct FnvHasher(u64);
-
-impl Default for FnvHasher {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Hasher for FnvHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-}
-
-type FnvMap<T> = HashMap<Box<str>, T, std::hash::BuildHasherDefault<FnvHasher>>;
+/// Every byte hashed here is operator-bounded config vocabulary, never
+/// attacker-chosen cardinality (#451 keeps raw client strings out of label
+/// values by contract).
+type HandleMap<T> = HashMap<Box<[u8]>, T, foldhash::fast::RandomState>;
 
 /// One worker's handle maps, one per handle shape. Field-per-shape rather
 /// than a value enum so every site gets its concrete handle type back
 /// without a runtime discriminant.
 #[derive(Default)]
 struct WorkerCache {
-    counters: FnvMap<metrics::Counter>,
-    gauges: FnvMap<metrics::Gauge>,
-    histograms: FnvMap<metrics::Histogram>,
-    request_series: FnvMap<RequestSeriesHandles>,
-    usage_series: FnvMap<UsageSeriesHandles>,
+    counters: HandleMap<metrics::Counter>,
+    gauges: HandleMap<metrics::Gauge>,
+    histograms: HandleMap<metrics::Histogram>,
+    request_series: HandleMap<RequestSeriesHandles>,
+    usage_series: HandleMap<UsageSeriesHandles>,
     /// Reused key buffer: the steady-state emit builds its lookup key in
     /// place and allocates nothing; only a first-sight miss allocates the
-    /// stored `Box<str>`.
-    key_buf: String,
+    /// stored `Box<[u8]>`.
+    key_buf: Vec<u8>,
 }
 
 thread_local! {
@@ -1052,79 +1022,59 @@ thread_local! {
 /// split proves to the borrow checker — a `&mut WorkerCache -> &mut map`
 /// signature would pin the whole cache and forbid reading the key.
 trait WorkerCached: Sized {
-    fn slot_with_key(cache: &mut WorkerCache) -> (&mut FnvMap<Self>, &str);
+    fn slot_with_key(cache: &mut WorkerCache) -> (&mut HandleMap<Self>, &[u8]);
 }
 
 impl WorkerCached for metrics::Counter {
-    fn slot_with_key(cache: &mut WorkerCache) -> (&mut FnvMap<Self>, &str) {
-        (&mut cache.counters, cache.key_buf.as_str())
+    fn slot_with_key(cache: &mut WorkerCache) -> (&mut HandleMap<Self>, &[u8]) {
+        (&mut cache.counters, cache.key_buf.as_slice())
     }
 }
 
 impl WorkerCached for metrics::Gauge {
-    fn slot_with_key(cache: &mut WorkerCache) -> (&mut FnvMap<Self>, &str) {
-        (&mut cache.gauges, cache.key_buf.as_str())
+    fn slot_with_key(cache: &mut WorkerCache) -> (&mut HandleMap<Self>, &[u8]) {
+        (&mut cache.gauges, cache.key_buf.as_slice())
     }
 }
 
 impl WorkerCached for metrics::Histogram {
-    fn slot_with_key(cache: &mut WorkerCache) -> (&mut FnvMap<Self>, &str) {
-        (&mut cache.histograms, cache.key_buf.as_str())
+    fn slot_with_key(cache: &mut WorkerCache) -> (&mut HandleMap<Self>, &[u8]) {
+        (&mut cache.histograms, cache.key_buf.as_slice())
     }
 }
 
 impl WorkerCached for RequestSeriesHandles {
-    fn slot_with_key(cache: &mut WorkerCache) -> (&mut FnvMap<Self>, &str) {
-        (&mut cache.request_series, cache.key_buf.as_str())
+    fn slot_with_key(cache: &mut WorkerCache) -> (&mut HandleMap<Self>, &[u8]) {
+        (&mut cache.request_series, cache.key_buf.as_slice())
     }
 }
 
 impl WorkerCached for UsageSeriesHandles {
-    fn slot_with_key(cache: &mut WorkerCache) -> (&mut FnvMap<Self>, &str) {
-        (&mut cache.usage_series, cache.key_buf.as_str())
+    fn slot_with_key(cache: &mut WorkerCache) -> (&mut HandleMap<Self>, &[u8]) {
+        (&mut cache.usage_series, cache.key_buf.as_slice())
     }
 }
 
-/// Writes one emit's label values into the worker-cache key buffer.
-/// Numeric/bool writers exist so `u16` statuses and flags key without a
-/// heap allocation; `dirty` flips when a value contains the separator,
-/// which sends that emit down the uncached path.
+/// Writes one emit's label values into the worker-cache key buffer, each
+/// behind its length, so that no two label sets share a key. A site writes
+/// its labels in a fixed order and with fixed types.
 struct WorkerKey<'a> {
-    buf: &'a mut String,
-    dirty: bool,
+    buf: &'a mut Vec<u8>,
 }
 
 impl WorkerKey<'_> {
     fn label(&mut self, value: &str) {
-        if value.contains(WORKER_KEY_SEP) {
-            self.dirty = true;
-        }
-        self.buf.push(WORKER_KEY_SEP);
-        self.buf.push_str(value);
+        self.buf
+            .extend_from_slice(&(value.len() as u32).to_ne_bytes());
+        self.buf.extend_from_slice(value.as_bytes());
     }
 
     fn label_u16(&mut self, value: u16) {
-        self.buf.push(WORKER_KEY_SEP);
-        // Hand-rolled digits: `fmt::write` machinery was a visible
-        // per-emit cost for what is a five-byte-max ASCII render.
-        let mut digits = [0u8; 5];
-        let mut i = digits.len();
-        let mut v = value;
-        loop {
-            i -= 1;
-            digits[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        self.buf
-            .push_str(std::str::from_utf8(&digits[i..]).expect("ascii digits"));
+        self.buf.extend_from_slice(&value.to_ne_bytes());
     }
 
     fn label_bool(&mut self, value: bool) {
-        self.buf.push(WORKER_KEY_SEP);
-        self.buf.push(if value { 't' } else { 'f' });
+        self.buf.push(u8::from(value));
     }
 }
 
@@ -1200,10 +1150,7 @@ impl Metrics {
                 handle,
                 scrape: Scrape::default(),
                 proxy_in_flight: Mutex::new(Vec::new()),
-                worker_key_prefix: format!(
-                    "{:x}",
-                    NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                ),
+                instance: NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 env_id: if env_id.is_empty() {
                     "unknown".to_string()
                 } else {
@@ -1256,6 +1203,26 @@ impl Metrics {
     /// [`Self::sync_memory`].
     pub fn memory_probes(&self) -> &crate::memory::MemoryProbes {
         &self.inner.memory
+    }
+
+    /// Count one read of a secret from the store `store`.
+    pub fn record_secret_fetch(&self, store: &str, result: &'static str) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            metrics::counter!(
+                M_SECRET_FETCHES_TOTAL,
+                "store" => store.to_owned(),
+                "result" => result,
+            )
+            .increment(1);
+        });
+    }
+
+    /// Report how many references to `store` currently fail.
+    pub fn set_secret_references_failing(&self, store: &str, count: usize) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            metrics::gauge!(M_SECRET_REFERENCES_FAILING, "store" => store.to_owned())
+                .set(count as f64);
+        });
     }
 
     /// Count one heap profile taken.
@@ -1380,14 +1347,6 @@ impl Metrics {
         if map.contains_key(key.as_str()) {
             return;
         }
-        // Safety valve, same reasoning as `WORKER_CACHE_CAPACITY`: these
-        // series are bounded by the configured resources, but an unforeseen
-        // unbounded dimension must not pin memory here. Losing a
-        // registration only means that series is not retirable — never a
-        // wrong value.
-        if map.len() >= RETIRABLE_CAPACITY {
-            return;
-        }
         map.insert(
             Box::from(key.as_str()),
             RetirableSeries {
@@ -1407,7 +1366,7 @@ impl Metrics {
         key.push_str(metric);
         for name in self.inner.recorder.selected_labels(metric) {
             if name != "env_id" {
-                key.push(WORKER_KEY_SEP);
+                key.push(RETIRABLE_KEY_SEP);
                 key.push_str(value(name));
             }
         }
@@ -1435,12 +1394,12 @@ impl Metrics {
     /// presence flag whose documented cleared value is `0`, and that is
     /// what the guard `details_present == 1` is written against.
     ///
-    /// A retired series is counted once. A [`GaugeLiveness::Gone`] one is
-    /// dropped from the registry. A [`GaugeLiveness::Stale`] one stays
-    /// registered and is re-marked on every sweep while it stays stale:
-    /// a request that resolved the old names before the change can still
-    /// write the old series after it was retired, and a name can come back
-    /// — a rename reverted — and go stale a second time.
+    /// A retired series is counted once. It stays registered, and is
+    /// re-marked on every sweep while it stays stale: a request that
+    /// resolved the key before the change can still write the series after
+    /// it was retired, and the same labels can come back — a rename
+    /// reverted, a key restored — and go stale a second time. The recorder
+    /// keeps the series itself for as long.
     pub fn retire_stale_gauges<L: Into<GaugeLiveness>>(
         &self,
         is_live: impl Fn(LiveGaugeSeries<'_>) -> L,
@@ -1478,6 +1437,7 @@ impl Metrics {
                         api_key_id: series.label("api_key_id"),
                         model: series.label("model"),
                         api_key_name: name("api_key_name"),
+                        tokens: series.metric == M_RATELIMIT_REMAINING_TOKENS,
                     },
                 };
                 let liveness = is_live(view).into();
@@ -1504,9 +1464,7 @@ impl Metrics {
                     .collect();
                 metrics::gauge!(series.metric, labels).set(value);
                 series.retired = true;
-                if liveness == GaugeLiveness::Stale {
-                    keep.push((key, series));
-                }
+                keep.push((key, series));
             }
         });
         let mut map = self.inner.retirable.lock().expect("retirable registry");
@@ -1771,9 +1729,9 @@ impl Metrics {
 
     pub fn record_headroom_tokens(&self, before: u64, after: u64, saved: u64) {
         for (name, count) in [
-            ("aisix_headroom_tokens_before_total", before),
-            ("aisix_headroom_tokens_after_total", after),
-            ("aisix_headroom_tokens_saved_total", saved),
+            (M_HEADROOM_TOKENS_BEFORE_TOTAL, before),
+            (M_HEADROOM_TOKENS_AFTER_TOTAL, after),
+            (M_HEADROOM_TOKENS_SAVED_TOTAL, saved),
         ] {
             self.cached_counter(name, count, |_| {}, || metrics::counter!(name));
         }
@@ -1836,8 +1794,10 @@ impl Metrics {
     /// limit source (`api_key`/`model`/`mcp`/`policy`); `policy_id`
     /// identifies the offending policy on the `policy` layer (bounded
     /// by the configured policy count) and is empty elsewhere.
-    /// Recorded at the quota gate, the one point every endpoint funnels
-    /// through (AISIX-Cloud#892).
+    /// Recorded once per refused request: at the quota gate, the one point
+    /// every endpoint funnels through (AISIX-Cloud#892), or, when a limit
+    /// only ruled out one of a request's targets, once the request is
+    /// answered 429.
     ///
     /// `policy` is the offending policy's `(id, name)` pair. Both labels
     /// carry the same empty placeholder when there is none, so the name
@@ -2184,24 +2144,14 @@ impl Metrics {
         WORKER_CACHE.with(|cell| {
             let cache = &mut *cell.borrow_mut();
             cache.key_buf.clear();
-            let dirty = {
-                let mut key = WorkerKey {
-                    buf: &mut cache.key_buf,
-                    dirty: false,
-                };
-                key.buf.push_str(&self.inner.worker_key_prefix);
-                key.buf.push(WORKER_KEY_SEP);
-                key.buf.push_str(site);
-                build_key(&mut key);
-                key.dirty
+            cache
+                .key_buf
+                .extend_from_slice(&self.inner.instance.to_ne_bytes());
+            let mut key = WorkerKey {
+                buf: &mut cache.key_buf,
             };
-            if dirty {
-                // A label value contained the key separator: emit through
-                // a freshly registered handle instead of risking two label
-                // sets aliasing one cache key. Same series, slow path.
-                use_handle(&register());
-                return;
-            }
+            key.label(site);
+            build_key(&mut key);
             let (map, key) = H::slot_with_key(cache);
             if let Some(handle) = map.get(key) {
                 use_handle(handle);
@@ -2946,6 +2896,22 @@ impl Metrics {
         );
     }
 
+    /// Count one record queued without its captured content, because the
+    /// exporter's undelivered records already held as much as they may.
+    pub fn record_otlp_fanout_content_omitted(&self, exporter: &str) {
+        self.cached_counter(
+            M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL,
+            1,
+            |k| k.label(exporter),
+            || {
+                metrics::counter!(
+                    M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL,
+                    "exporter" => exporter.to_string(),
+                )
+            },
+        );
+    }
+
     /// Count `records` telemetry records the fan-out lost, by exporter
     /// and by `reason` (`queue_full` / `worker_stopped` /
     /// `retries_exhausted` / `permanent_error`).
@@ -3179,6 +3145,83 @@ fn bool_str(value: bool) -> &'static str {
     }
 }
 
+/// (lowercase substring, label) — ordered: products/SDKs before generic libs.
+const CLIENT_TYPES: &[(&str, &str)] = &[
+    ("claude-cli", "claude-code"),
+    ("claude-code", "claude-code"),
+    ("codex", "codex"),
+    ("cline", "cline"),
+    // Cline-family forks (AISIX-Cloud#1045). Each sends `<Product>/<ver>`
+    // on its OpenAI-compatible provider path (Roo since PR #5492,
+    // Kilo ≤5.16.2, Zoo ≥3.54.0); the second spelling covers the
+    // `roo-code/<ver> (<os>; <arch>)`-style native-path variants.
+    ("roo-code", "roo-code"),
+    ("roocode", "roo-code"),
+    ("kilo-code", "kilocode"),
+    ("kilocode", "kilocode"),
+    ("zoo-code", "zoo-code"),
+    ("zoocode", "zoo-code"),
+    // VS Code Copilot Chat BYOK sends `GitHubCopilotChat/<ver>` from
+    // the user's machine; the broader needle also catches other
+    // `GitHubCopilot*` variants should they surface in a UA.
+    ("githubcopilot", "github-copilot"),
+    // Cursor routes BYO-endpoint traffic through its own backend,
+    // which presents `Cursor/1.0` (version segment is fixed).
+    ("cursor", "cursor"),
+    // Terminal agents / editors (AISIX-Cloud#1045). opencode PREFIXES
+    // the Vercel AI SDK UA (`opencode/<ver> ai-sdk/…`), so it must
+    // stay ahead of the `ai-sdk/provider-utils` bucket below. Qwen
+    // Code sends `QwenCode/<ver> (<os>; <arch>)` on OpenAI paths but
+    // masquerades as `claude-cli/…` toward non-Anthropic hosts on its
+    // Anthropic path — that traffic lands in `claude-code`, which a
+    // substring table cannot untangle. Gemini CLI embeds the surface
+    // (`GeminiCLI-tui/<ver>/<model> (…)`). `zed/` keeps the slash so
+    // the needle requires the `Zed/<ver>` token form.
+    ("opencode", "opencode"),
+    ("qwencode", "qwen-code"),
+    ("geminicli", "gemini-cli"),
+    ("charm-crush", "crush"),
+    ("zed/", "zed"),
+    ("aider", "aider"),
+    ("openai-python", "openai-python"),
+    ("openai/python", "openai-python"),
+    ("openai-node", "openai-node"),
+    ("openai/js", "openai-node"),
+    ("anthropic-sdk-python", "anthropic-python"),
+    ("anthropic/python", "anthropic-python"),
+    ("anthropic-sdk-typescript", "anthropic-typescript"),
+    ("anthropic/js", "anthropic-typescript"),
+    ("langchain", "langchain"),
+    ("llama-index", "llamaindex"),
+    ("llama_index", "llamaindex"),
+    ("llamaindex", "llamaindex"),
+    ("litellm", "litellm"),
+    // Vercel AI SDK default UA (`ai/<v> ai-sdk/provider-utils/<v>
+    // runtime/<rt>`) — the whole-SDK bucket for tools that don't
+    // override it (Cline 4.x, Kilo Code 7.x, …).
+    ("ai-sdk/provider-utils", "vercel-ai-sdk"),
+    ("curl", "curl"),
+    ("python-requests", "python-requests"),
+    ("python-httpx", "httpx"),
+    ("httpx", "httpx"),
+    ("aiohttp", "aiohttp"),
+    ("okhttp", "okhttp"),
+    ("go-http-client", "go-http-client"),
+    ("node-fetch", "node"),
+    ("undici", "node"),
+    ("axios", "node"),
+    ("postmanruntime", "postman"),
+    ("mozilla", "browser"),
+];
+
+/// Finds every needle of [`CLIENT_TYPES`] in one pass over the user agent.
+static CLIENT_TYPE_NEEDLES: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build(CLIENT_TYPES.iter().map(|(needle, _)| needle))
+        .expect("the built-in client needles compile")
+});
+
 /// Normalise a raw inbound `User-Agent` into a BOUNDED `client_type` label
 /// for [`M_LLM_TOKENS_BY_CLIENT_TOTAL`] (#890 req-4).
 ///
@@ -3190,82 +3233,22 @@ fn bool_str(value: bool) -> &'static str {
 /// user-agent and its version are preserved on the `UsageEvent`/logs — only
 /// this coarse, bounded type ever becomes a metric label.
 pub fn client_type_from_user_agent(user_agent: &str) -> &'static str {
-    let ua = user_agent.trim().to_ascii_lowercase();
-    if ua.is_empty() {
+    if user_agent.trim().is_empty() {
         return "unknown";
     }
-    // (substring, label) — ordered: products/SDKs before generic libs.
-    const TABLE: &[(&str, &str)] = &[
-        ("claude-cli", "claude-code"),
-        ("claude-code", "claude-code"),
-        ("codex", "codex"),
-        ("cline", "cline"),
-        // Cline-family forks (AISIX-Cloud#1045). Each sends `<Product>/<ver>`
-        // on its OpenAI-compatible provider path (Roo since PR #5492,
-        // Kilo ≤5.16.2, Zoo ≥3.54.0); the second spelling covers the
-        // `roo-code/<ver> (<os>; <arch>)`-style native-path variants.
-        ("roo-code", "roo-code"),
-        ("roocode", "roo-code"),
-        ("kilo-code", "kilocode"),
-        ("kilocode", "kilocode"),
-        ("zoo-code", "zoo-code"),
-        ("zoocode", "zoo-code"),
-        // VS Code Copilot Chat BYOK sends `GitHubCopilotChat/<ver>` from
-        // the user's machine; the broader needle also catches other
-        // `GitHubCopilot*` variants should they surface in a UA.
-        ("githubcopilot", "github-copilot"),
-        // Cursor routes BYO-endpoint traffic through its own backend,
-        // which presents `Cursor/1.0` (version segment is fixed).
-        ("cursor", "cursor"),
-        // Terminal agents / editors (AISIX-Cloud#1045). opencode PREFIXES
-        // the Vercel AI SDK UA (`opencode/<ver> ai-sdk/…`), so it must
-        // stay ahead of the `ai-sdk/provider-utils` bucket below. Qwen
-        // Code sends `QwenCode/<ver> (<os>; <arch>)` on OpenAI paths but
-        // masquerades as `claude-cli/…` toward non-Anthropic hosts on its
-        // Anthropic path — that traffic lands in `claude-code`, which a
-        // substring table cannot untangle. Gemini CLI embeds the surface
-        // (`GeminiCLI-tui/<ver>/<model> (…)`). `zed/` keeps the slash so
-        // the needle requires the `Zed/<ver>` token form.
-        ("opencode", "opencode"),
-        ("qwencode", "qwen-code"),
-        ("geminicli", "gemini-cli"),
-        ("charm-crush", "crush"),
-        ("zed/", "zed"),
-        ("aider", "aider"),
-        ("openai-python", "openai-python"),
-        ("openai/python", "openai-python"),
-        ("openai-node", "openai-node"),
-        ("openai/js", "openai-node"),
-        ("anthropic-sdk-python", "anthropic-python"),
-        ("anthropic/python", "anthropic-python"),
-        ("anthropic-sdk-typescript", "anthropic-typescript"),
-        ("anthropic/js", "anthropic-typescript"),
-        ("langchain", "langchain"),
-        ("llama-index", "llamaindex"),
-        ("llama_index", "llamaindex"),
-        ("llamaindex", "llamaindex"),
-        ("litellm", "litellm"),
-        // Vercel AI SDK default UA (`ai/<v> ai-sdk/provider-utils/<v>
-        // runtime/<rt>`) — the whole-SDK bucket for tools that don't
-        // override it (Cline 4.x, Kilo Code 7.x, …).
-        ("ai-sdk/provider-utils", "vercel-ai-sdk"),
-        ("curl", "curl"),
-        ("python-requests", "python-requests"),
-        ("python-httpx", "httpx"),
-        ("httpx", "httpx"),
-        ("aiohttp", "aiohttp"),
-        ("okhttp", "okhttp"),
-        ("go-http-client", "go-http-client"),
-        ("node-fetch", "node"),
-        ("undici", "node"),
-        ("axios", "node"),
-        ("postmanruntime", "postman"),
-        ("mozilla", "browser"),
-    ];
-    for (needle, label) in TABLE {
-        if ua.contains(needle) {
-            return label;
-        }
+    // The first entry of the table that occurs anywhere, not the entry that
+    // occurs first.
+    let known = CLIENT_TYPE_NEEDLES
+        .find_overlapping_iter(user_agent)
+        .map(|found| found.pattern())
+        .min();
+    if let Some(entry) = known {
+        return CLIENT_TYPES[entry.as_usize()].1;
+    }
+    // The whole User-Agent of Node's built-in `fetch`; as a needle it would
+    // claim every product that names its Node version.
+    if user_agent.trim().eq_ignore_ascii_case("node") {
+        return "node";
     }
     "other"
 }
@@ -4745,10 +4728,9 @@ mod tests {
     #[test]
     fn separator_bearing_label_values_never_alias_cached_series() {
         let metrics = Metrics::new(false);
-        // These two label sets join to the SAME byte sequence under the
-        // cache-key separator; the dirty-key fallback must keep them
-        // distinct series (uncached, correct) rather than folding them
-        // into one cache entry.
+        // These two label sets are the SAME byte sequence when they are
+        // joined with a separator; the cache must keep them distinct series
+        // rather than folding them into one entry.
         let labels_a = RequestLabels {
             model: "x\u{1f}y",
             upstream_model: "z",
@@ -4765,8 +4747,8 @@ mod tests {
 
         assert_eq!(
             Metrics::worker_request_series_len(),
-            0,
-            "a separator-bearing label value must never be cached"
+            2,
+            "each label set has its own cache entry"
         );
         let rendered = metrics.render();
         let series: Vec<&str> = rendered
@@ -4780,6 +4762,28 @@ mod tests {
         );
         assert!(series.iter().any(|line| line.ends_with(" 1")));
         assert!(series.iter().any(|line| line.ends_with(" 2")));
+    }
+
+    #[test]
+    fn neighbouring_label_values_never_alias_cached_series() {
+        let metrics = Metrics::new(false);
+        // The same bytes when nothing marks where a label ends.
+        for (model, upstream_model) in [("x", "yz"), ("xy", "z")] {
+            metrics.record_proxy_and_llm_request(
+                RequestLabels {
+                    model,
+                    upstream_model,
+                    ..RequestLabels::default()
+                },
+                Duration::from_millis(1),
+            );
+        }
+        assert_eq!(Metrics::worker_request_series_len(), 2);
+        let rendered = metrics.render();
+        let series = rendered
+            .lines()
+            .filter(|line| line.starts_with(M_PROXY_REQUESTS_TOTAL));
+        assert_eq!(series.count(), 2, "{rendered}");
     }
 
     #[test]
@@ -5824,6 +5828,21 @@ mod tests {
         );
     }
 
+    /// A deleted key's last requests write through the handles their workers
+    /// already hold, which never register again.
+    #[test]
+    fn a_deleted_keys_series_is_retired_however_late_it_is_written() {
+        let m = named_budget_metrics();
+        m.set_budget_gauges(named("Platform"), spend(40.0));
+        assert_eq!(m.retire_stale_gauges(|_| false), 2);
+        m.set_budget_gauges(named("Platform"), spend(41.0));
+        m.retire_stale_gauges(|_| false);
+        assert_eq!(
+            spent_by_team(&m),
+            vec![("Platform".to_owned(), "NaN".to_owned())]
+        );
+    }
+
     /// The same for the rate-limit gauges and `api_key_name`.
     #[test]
     fn a_key_rename_retires_the_remaining_gauge_under_the_old_name() {
@@ -6654,6 +6673,34 @@ mod tests {
             client_type_from_user_agent("SomeRandomBespokeClient/9.9"),
             "other"
         );
+    }
+
+    /// The order of the table decides between two entries that both occur,
+    /// wherever they stand and even when one contains the other.
+    #[test]
+    fn the_first_entry_of_the_client_table_that_occurs_wins() {
+        let in_order = |user_agent: &str| {
+            let user_agent = user_agent.to_ascii_lowercase();
+            CLIENT_TYPES
+                .iter()
+                .find(|(needle, _)| user_agent.contains(needle))
+                .map_or("other", |(_, label)| label)
+        };
+        for (a, _) in CLIENT_TYPES {
+            assert_ne!(client_type_from_user_agent(a), "other", "{a}");
+            for (b, _) in CLIENT_TYPES {
+                for user_agent in [
+                    format!("{a}/1.0 {b}/2.0"),
+                    format!("x{}{b}y", a.to_ascii_uppercase()),
+                ] {
+                    assert_eq!(
+                        client_type_from_user_agent(&user_agent),
+                        in_order(&user_agent),
+                        "{user_agent}"
+                    );
+                }
+            }
+        }
     }
 
     /// AISIX-Cloud#1045: coding clients added from source-verified UA

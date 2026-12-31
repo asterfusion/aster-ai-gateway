@@ -45,7 +45,7 @@ pub fn new_id() -> String {
 }
 
 pub fn take_request_id(body: &mut Value) -> Result<String, AdminError> {
-    match body.as_object_mut().and_then(|o| o.remove("id")) {
+    match body.as_object_mut().and_then(|o| o.shift_remove("id")) {
         Some(Value::String(id)) => canonical_uuid(&id),
         Some(_) => Err(AdminError::BadRequest(
             "id must be a lowercase hyphenated UUID".into(),

@@ -39,13 +39,9 @@ use aisix_gateway::{Bridge, BridgeError, Hub};
 /// upstream from one that was never reached (AISIX-Cloud#1093).
 pub(crate) fn reqwest_error_to_bridge(e: &reqwest::Error, started: Instant) -> BridgeError {
     if e.is_timeout() {
-        BridgeError::Timeout {
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            cause: aisix_gateway::transport_error_message(e),
-        }
-    } else {
-        BridgeError::http_transport(e)
+        return aisix_gateway::classify_send_error(e, started);
     }
+    BridgeError::http_transport(e)
 }
 
 use crate::error::ProxyError;
@@ -66,6 +62,13 @@ use crate::error::ProxyError;
 /// migration gap.
 pub(crate) fn resolve_bridge(hub: &Hub, provider_key: &ProviderKey) -> Option<Arc<dyn Bridge>> {
     hub.dispatch_two_tier(provider_key)
+}
+
+/// Whether [`resolve_bridge`] hands the key to the Anthropic bridge: the
+/// provider's own bridge comes first, the adapter's after it.
+pub(crate) fn served_by_anthropic_bridge(key: &ProviderKey) -> bool {
+    key.provider == "anthropic"
+        || (key.adapter == Some(aisix_core::Adapter::Anthropic) && key.provider != "openai")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,11 +127,34 @@ pub(crate) fn resolve_chat_bridge(hub: &Hub, key: &ProviderKey) -> Option<Arc<dy
     }
 }
 
-/// Look up the `ProviderKey` a given `Model` references. Returns a
-/// 400 if the Model is a virtual router (those don't dispatch
-/// directly — caller should walk `routing.targets` first), or if the
-/// referenced ProviderKey row is missing from the snapshot.
+/// Refuse a key whose credential could not be read from its secret store.
+/// Like any other target the gateway has no usable credential for, it is a
+/// failed attempt that a routing group moves past.
+pub(crate) fn require_resolved(key: &ProviderKey) -> Result<(), BridgeError> {
+    match &key.unresolved_secret {
+        Some(unresolved) => Err(BridgeError::InvalidUpstreamCredentials(format!(
+            "provider key {unresolved}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Look up the `ProviderKey` to call a given `Model` with. Fails as
+/// [`referenced_provider_key`] does, and as [`require_resolved`] does.
 pub(crate) fn resolve_provider_key(
+    snapshot: &AisixSnapshot,
+    model: &Model,
+) -> Result<Arc<ResourceEntry<ProviderKey>>, ProxyError> {
+    let entry = referenced_provider_key(snapshot, model)?;
+    require_resolved(&entry.value)?;
+    Ok(entry)
+}
+
+/// The `ProviderKey` a given `Model` references, to read anything but its
+/// credentials from. Returns a 400 if the Model is a virtual router (those
+/// don't dispatch directly — caller should walk `routing.targets` first), or
+/// if the referenced ProviderKey row is missing from the snapshot.
+pub(crate) fn referenced_provider_key(
     snapshot: &AisixSnapshot,
     model: &Model,
 ) -> Result<Arc<ResourceEntry<ProviderKey>>, ProxyError> {
@@ -138,18 +164,18 @@ pub(crate) fn resolve_provider_key(
             model.display_name
         ))
     })?;
+    // The request has now committed to a concrete target. Everything that
+    // can still go wrong from here — a missing or unusable credential, the
+    // upstream itself — produces an error that carries no upstream identity,
+    // so the attribution is recorded at the last point that has it
+    // (AISIX-Cloud#1325).
+    crate::attribution::note_target(model, pk_id);
     let entry = snapshot.provider_keys.get_by_id(pk_id).ok_or_else(|| {
         ProxyError::InvalidRequest(format!(
             "model {:?} references unknown provider_key_id {pk_id:?}",
             model.display_name
         ))
     })?;
-    // The request has now committed to a concrete target. Everything that
-    // can still go wrong from here — an unusable credential, the upstream
-    // itself — produces an error that carries no upstream identity, so the
-    // attribution is recorded at the last point that has it
-    // (AISIX-Cloud#1325).
-    crate::attribution::note_target(model, &entry.id);
     if let Some(sse) = crate::attribution::sse_request() {
         sse.note_provider_key(&entry.value);
     }
@@ -233,10 +259,10 @@ pub(crate) fn selected_provider_key(
     let key = snapshot
         .provider_keys
         .get_by_id(model.provider_key_id.as_deref()?)?;
-    if let (Some(client), Some(slot)) = (client, surface.slot(model, &key.value)) {
+    if let (Some(client), Some(_)) = (client, surface.slot(model, &key.value)) {
         let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.value.request.as_ref())
             .with_client_headers(&client.headers);
-        if aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims(slot) {
+        if aisix_gateway::ForwardedClientHeaders::resolve(&ctx).brings_credential() {
             return None;
         }
     }
@@ -257,18 +283,24 @@ pub(crate) fn selected_provider_key(
 /// so this guard is what every NON-chat endpoint (embeddings, images,
 /// audio, completions, …) hits for an ensemble model.
 pub(crate) fn require_provider(model: &Model) -> Result<&str, ProxyError> {
-    if model.is_ensemble() {
-        return Err(ProxyError::InvalidRequest(format!(
-            "model `{}` is an ensemble model; only /v1/chat/completions is supported",
-            model.display_name
-        )));
-    }
+    refuse_ensemble(model)?;
     model.provider.as_deref().ok_or_else(|| {
         ProxyError::InvalidRequest(format!(
             "model {:?} has no provider (routing models can't be dispatched directly)",
             model.display_name
         ))
     })
+}
+
+/// The refusal of an ensemble model on every endpoint but chat.
+pub(crate) fn refuse_ensemble(model: &Model) -> Result<(), ProxyError> {
+    if model.is_ensemble() {
+        return Err(ProxyError::InvalidRequest(format!(
+            "model `{}` is an ensemble model; only /v1/chat/completions is supported",
+            model.display_name
+        )));
+    }
+    Ok(())
 }
 
 /// Enforce a Model's client-IP allowlist (`allowed_cidrs`, #557).
@@ -391,7 +423,7 @@ pub(crate) fn messages_reach_claude(
 ) -> bool {
     platform
         || is_first_party_anthropic(snapshot, model)
-        || resolve_provider_key(snapshot, model)
+        || referenced_provider_key(snapshot, model)
             .ok()
             .and_then(|pk| resolve_base_url_for(&pk.value, ApiSurface::Messages).ok())
             .and_then(|base| reqwest::Url::parse(&base).ok())
@@ -443,7 +475,7 @@ pub(crate) fn serves_natively(
     model: &Model,
     surface: ApiSurface,
 ) -> bool {
-    let pk = resolve_provider_key(snapshot, model).ok();
+    let pk = referenced_provider_key(snapshot, model).ok();
     serves_natively_with(model, pk.as_ref().map(|e| &e.value), surface)
 }
 
@@ -514,7 +546,7 @@ pub(crate) fn responses_served_natively(
     model: &Model,
     declares_additional_tools: bool,
 ) -> bool {
-    let pk = resolve_provider_key(snapshot, model).ok();
+    let pk = referenced_provider_key(snapshot, model).ok();
     responses_served_natively_with(
         model,
         pk.as_ref().map(|e| &e.value),
@@ -554,19 +586,70 @@ pub(crate) fn references_azure_key(snapshot: &AisixSnapshot, model: &Model) -> b
         .is_some_and(|entry| is_azure_key(&entry.value))
 }
 
+/// Whether `model` is sent OpenAI's images API: OpenAI's own, Azure OpenAI's,
+/// or that of a key speaking OpenAI's protocol, as chat reads it. Anthropic
+/// has no images API whatever key its model names.
+pub(crate) fn speaks_openai_images(snapshot: &AisixSnapshot, model: &Model) -> bool {
+    let vendor = model.provider.as_deref();
+    vendor == Some("openai")
+        || references_azure_key(snapshot, model)
+        || (vendor != Some("anthropic")
+            && model
+                .provider_key_id
+                .as_deref()
+                .and_then(|id| snapshot.provider_keys.get_by_id(id))
+                .is_some_and(|key| {
+                    aisix_gateway::hub::upstream_protocol(&key.value)
+                        == aisix_core::Adapter::Openai.wire_protocol()
+                }))
+}
+
+/// The adapter a relay of OpenAI's own API reads off `key`: the one it names,
+/// or OpenAI's for an `openai` key naming none, which every bridge serves.
+pub(crate) fn openai_relay_adapter(key: &ProviderKey) -> Option<aisix_core::Adapter> {
+    key.adapter.or_else(|| {
+        key.provider
+            .eq_ignore_ascii_case("openai")
+            .then_some(aisix_core::Adapter::Openai)
+    })
+}
+
+/// Refuse a Bedrock or Vertex AI key on a route that relays OpenAI's API
+/// itself: the key's secret is a JSON credential for signing or minting, not
+/// a bearer token.
+pub(crate) fn refuse_cloud_platform_key(
+    key: &ProviderKey,
+    model: &Model,
+    endpoint: &str,
+) -> Result<(), ProxyError> {
+    match key.adapter {
+        Some(aisix_core::Adapter::Bedrock) | Some(aisix_core::Adapter::Vertex) => {
+            Err(ProxyError::InvalidRequest(format!(
+                "model {:?} is on Amazon Bedrock or Vertex AI, which do not serve {endpoint}",
+                model.display_name
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The URL and auth header a direct-upstream route sends `operation` to on
 /// an Azure key: the shared Azure builder's URL, and the key's secret as
 /// `api-key` (or a minted Entra ID token as a bearer), never as a bearer
-/// API key. The error is the bridge's, for the caller to count against the
-/// target's cooldown as the bridge paths do.
+/// API key. A minted token is waited for no longer than `deadline`; the last
+/// element is how long that took, for the caller to take off the deadline of
+/// the request itself. The error is the bridge's, for the caller to count
+/// against the target's cooldown as the bridge paths do.
 pub(crate) async fn azure_upstream(
     pk_entry: &ResourceEntry<ProviderKey>,
     deployment: &str,
     operation: aisix_provider_azure_openai::AzureOperation,
+    deadline: Option<std::time::Duration>,
 ) -> Result<
     (
         aisix_gateway::url_cache::EndpointUrl,
         (axum::http::HeaderName, axum::http::HeaderValue),
+        std::time::Duration,
     ),
     BridgeError,
 > {
@@ -576,10 +659,11 @@ pub(crate) async fn azure_upstream(
         deployment,
         operation,
     )?;
+    let started = std::time::Instant::now();
     let credential =
-        aisix_provider_azure_openai::resolve_credential(&pk_entry.value.api_key).await?;
+        aisix_provider_azure_openai::resolve_credential(&pk_entry.value.api_key, deadline).await?;
     let auth = aisix_provider_azure_openai::auth_header(&credential)?;
-    Ok((url, auth))
+    Ok((url, auth, started.elapsed()))
 }
 
 /// The error of a non-2xx answer on a direct-upstream route, parsed by the
@@ -698,12 +782,22 @@ pub(crate) fn resolve_base_url(provider_key: &ProviderKey) -> Result<String, Pro
                  standalone: directly on the resource). Only the openai \
                  vendor has a built-in default base."
             );
-            Err(ProxyError::InvalidRequest(format!(
-                "provider_key {:?} has no api_base configured",
-                provider_key.display_name
-            )))
+            Err(missing_api_base(provider_key))
         }
     }
+}
+
+/// The refusal of a key without the `api_base` its endpoint needs: the
+/// target's own configuration, so a group moves past it.
+pub(crate) fn missing_api_base(provider_key: &ProviderKey) -> ProxyError {
+    let message = format!(
+        "provider_key {:?} has no api_base configured",
+        provider_key.display_name
+    );
+    ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint {
+        diagnostic: message.clone(),
+        message,
+    })
 }
 
 /// The base URL a request on `surface` (or on the key's default route, for
@@ -801,6 +895,21 @@ pub(crate) fn build_openai_url(base: &str, path: &str) -> String {
     } else {
         format!("{trimmed}/v1{path}")
     }
+}
+
+/// The guardrail view of a multipart form: a user message per `prompt` field.
+pub(crate) fn prompt_fields_to_chat(
+    model: &str,
+    fields: &[(String, Option<String>, Option<String>, bytes::Bytes)],
+) -> aisix_gateway::ChatFormat {
+    let messages = fields
+        .iter()
+        .filter(|(name, ..)| name == "prompt")
+        .filter_map(|(.., data)| std::str::from_utf8(data).ok())
+        .filter(|s| !s.is_empty())
+        .map(aisix_gateway::ChatMessage::user)
+        .collect();
+    aisix_gateway::ChatFormat::new(model, messages)
 }
 
 /// Rewrite every multipart `prompt` field through the chain's mask rules.
@@ -1153,8 +1262,9 @@ pub(crate) fn upstream_body_is_sse(headers: &axum::http::HeaderMap) -> bool {
 pub(crate) async fn json_body_within(
     resp: reqwest::Response,
     deadline: Option<std::time::Duration>,
+    started: Instant,
 ) -> Result<serde_json::Value, BridgeError> {
-    let read = aisix_gateway::upstream_json(resp);
+    let read = aisix_gateway::upstream_json(resp, started);
     match deadline {
         Some(d) => tokio::time::timeout(d, read)
             .await
@@ -1682,13 +1792,13 @@ mod tests {
             serde_json::from_str(r#"{"display_name":"x","api_key":"k"}"#).unwrap();
         let err = resolve_base_url(&pk).unwrap_err();
         match err {
-            ProxyError::InvalidRequest(msg) => {
+            ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint { message, .. }) => {
                 assert!(
-                    msg.contains("api_base"),
-                    "error must mention api_base; got: {msg}"
+                    message.contains("api_base"),
+                    "error must mention api_base; got: {message}"
                 );
             }
-            other => panic!("expected InvalidRequest, got {other:?}"),
+            other => panic!("expected InvalidUpstreamEndpoint, got {other:?}"),
         }
     }
 
@@ -1739,7 +1849,7 @@ mod tests {
             ))
             .unwrap();
             assert!(
-                matches!(resolve_base_url(&pk), Err(ProxyError::InvalidRequest(_))),
+                resolve_base_url(&pk).is_err(),
                 "adapter {adapter:?} must not fall back to the OpenAI default base"
             );
         }
@@ -1927,10 +2037,7 @@ mod tests {
             r#"{"display_name":"x","api_key":"k","provider":"deepseek","adapter":"openai"}"#,
         )
         .unwrap();
-        assert!(matches!(
-            resolve_base_url(&pk).unwrap_err(),
-            ProxyError::InvalidRequest(_)
-        ));
+        assert!(resolve_base_url(&pk).is_err());
     }
 
     fn pk_with_base(api_base: &str) -> ProviderKey {
@@ -2270,6 +2377,7 @@ mod tests {
                 _ctx: &BridgeContext,
             ) -> Result<ChatResponse, BridgeError> {
                 Ok(ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: "stub".into(),

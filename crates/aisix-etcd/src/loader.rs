@@ -30,16 +30,16 @@ use aisix_core::models::{
     validate_guardrail_lenient, validate_mcp_auth_settings_lenient, validate_mcp_policy_lenient,
     validate_mcp_server_lenient, validate_model_lenient, validate_observability_exporter_lenient,
     validate_oidc_provider_lenient, validate_passthrough_route_lenient,
-    validate_provider_key_lenient, validate_rate_limit_policy_lenient, A2aAgent, ApiKey,
+    validate_provider_key_lenient, validate_rate_limit_policy_lenient, A2aAgent, ApiKey, AppliesTo,
     CachePolicy, ClaimMapping, Guardrail, GuardrailAttachment, GuardrailHookPoint, GuardrailKind,
     McpAuthSettings, McpPolicy, McpServer, Model, ObservabilityExporter, OidcProvider,
     PassthroughRoute, ProviderKey, RateLimitPolicy, SchemaError,
 };
 use aisix_core::models::{
     validate_budget_lenient, validate_budget_policy_lenient, validate_id_signing_key_lenient,
-    validate_pricing_lenient, validate_team_lenient, validate_usage_accounting_lenient,
-    validate_user_lenient, Budget, BudgetPolicy, IdSigningKey, Pricing, Team, UsageAccounting,
-    User,
+    validate_pricing_lenient, validate_secret_store_lenient, validate_team_lenient,
+    validate_usage_accounting_lenient, validate_user_lenient, Budget, BudgetPolicy, IdSigningKey,
+    Pricing, SecretStore, Team, UsageAccounting, User,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::AisixSnapshot;
@@ -430,6 +430,17 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     validate_cache_policy_lenient,
                     &mut stats,
                 ) {
+                    if entry.value.applies_to_model_id.is_none()
+                        && entry.value.parsed_applies_to(&snapshot) == AppliesTo::Unknown
+                    {
+                        tracing::warn!(
+                            key = %raw.key,
+                            policy = %entry.value.name,
+                            applies_to = %entry.value.applies_to,
+                            "cache policy matches no request: applies_to is not \"all\", \
+                             \"model:<name>\" or \"api_key:<id>\""
+                        );
+                    }
                     snapshot.cache_policies.insert(entry);
                 }
             }
@@ -627,6 +638,18 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     snapshot.id_signing_key.insert(entry);
                 }
             }
+            "secret_stores" => {
+                if let Some(entry) = validate_and_parse::<SecretStore>(
+                    &raw.key,
+                    raw.revision,
+                    parsed,
+                    &value,
+                    validate_secret_store_lenient,
+                    &mut stats,
+                ) {
+                    snapshot.secret_stores.insert(entry);
+                }
+            }
             "usage_accounting" => {
                 if let Some(entry) = validate_and_parse::<UsageAccounting>(
                     &raw.key,
@@ -802,6 +825,7 @@ fn schema_reported_resource(row_kind: &str) -> Option<&'static str> {
         "observability_exporters" => Some("observability_exporter"),
         "models" => Some("model"),
         "rate_limit_policies" => Some("rate_limit_policy"),
+        "secret_stores" => Some("secret_store"),
         _ => None,
     }
 }

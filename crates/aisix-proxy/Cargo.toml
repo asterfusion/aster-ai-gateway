@@ -52,14 +52,21 @@ tower-http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
+flate2.workspace = true
+ruzstd.workspace = true
 regex.workspace = true
 aho-corasick.workspace = true
+memchr = "2"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 # Token-estimation fallback for usage telemetry (token_estimate.rs).
 tiktoken-rs.workspace = true
 futures.workspace = true
 tokio-tungstenite.workspace = true
+# The realtime sessions take over the upgraded connection themselves: axum's
+# `WebSocket` gives no access to the stream under it.
+hyper.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"] }
 async-trait.workspace = true
 async-stream = "0.3"
 dashmap.workspace = true
@@ -105,6 +112,9 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 # [dependencies] so the /v1/messages handler can use their primitives
 # in non-test builds too.
 wiremock.workspace = true
+# The platforms whose request-memory bounds `request_body_memory` checks.
+aisix-provider-bedrock = { path = "../aisix-provider-bedrock" }
+aisix-provider-vertex = { path = "../aisix-provider-vertex" }
 # Captures the auth-denial log lines so their per-request fields are pinned.
 tracing-subscriber.workspace = true
 # The budget-gate boundary test loads a real `aisix_core::Config` from

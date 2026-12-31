@@ -72,14 +72,14 @@ pub struct McpServer {
     pub url: String,
 
     /// The OpenAPI 3.x document (as a JSON object) whose operations become
-    /// this server's tools. Required when `type` is `openapi`; ignored
-    /// otherwise. A document with no operation that can become a tool is
-    /// rejected.
+    /// this server's tools. Required when `type` is `openapi`, and
+    /// refused for any other `type`. A document with no operation that can
+    /// become a tool is rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<serde_json::Value>,
 
     /// Header name the API key is sent under when `type` is `openapi` and
-    /// `auth_type` is `api_key`. Defaults to `x-api-key` when unset. Ignored
+    /// `auth_type` is `api_key`. Defaults to `x-api-key` when unset. Refused
     /// for `type: mcp`, whose API-key header is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
@@ -199,7 +199,9 @@ pub struct McpServer {
     /// otherwise do with it. Naming the credential slot `auth_type` would
     /// fill — `authorization` for `bearer` and `oauth2`, `api_key_header`
     /// for `api_key` — hands the server the caller's own credential in
-    /// place of the gateway's, never both. `oauth_delegate`,
+    /// place of the gateway's, never both; so does a caller's
+    /// `authorization`, `x-api-key`, `api-key` or `x-goog-api-key` in
+    /// another slot than the gateway's. `oauth_delegate`,
     /// `oauth2_token_exchange` and `oauth2_authorization_code` own
     /// `authorization` themselves, so naming it on such a server has no
     /// effect. That is what lets an internal
@@ -236,6 +238,11 @@ pub struct McpServer {
     /// cannot be called.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+
+    /// Set while a credential of this row is a secret reference with no
+    /// value. Never part of the document.
+    #[serde(skip)]
+    pub unresolved_secret: Option<crate::models::UnresolvedSecret>,
 
     /// Filled in by the snapshot loader from the etcd key path.
     #[serde(skip)]
@@ -623,7 +630,7 @@ mod tests {
                 "name": "erp", "url": "https://x/mcp", "auth_type": "oauth2",
                 "secret": "cs", "client_id": "cid", "token_url": "https://auth/token"
             });
-            v.as_object_mut().unwrap().remove(omit);
+            v.as_object_mut().unwrap().shift_remove(omit);
             crate::models::schema::validate_mcp_server(&v)
                 .expect_err(&format!("oauth2 missing only {omit} must be rejected"));
         }
@@ -653,7 +660,7 @@ mod tests {
         // api_key_header requires api_key auth specifically — `none` is not enough.
         let mut v = base.clone();
         v["auth_type"] = json!("none");
-        v.as_object_mut().unwrap().remove("secret");
+        v.as_object_mut().unwrap().shift_remove("secret");
         crate::models::schema::validate_mcp_server(&v)
             .expect_err("a header with auth_type none must be rejected");
 
@@ -661,7 +668,7 @@ mod tests {
         let mut v = base.clone();
         v["api_key_header"] = json!(null);
         v["auth_type"] = json!("none");
-        v.as_object_mut().unwrap().remove("secret");
+        v.as_object_mut().unwrap().shift_remove("secret");
         crate::models::schema::validate_mcp_server(&v).expect("api_key_header: null means absent");
     }
 
@@ -795,7 +802,7 @@ mod tests {
             "token_exchange_profile",
         ] {
             let mut doc = complete.clone();
-            doc.as_object_mut().unwrap().remove(field);
+            doc.as_object_mut().unwrap().shift_remove(field);
             validate_mcp_server(&doc).expect_err(&format!("{field} is required"));
         }
         let mut empty_scopes = complete.clone();
@@ -947,6 +954,7 @@ mod tests {
             forward_client_headers: Vec::new(),
             timeout_ms: None,
             enabled: true,
+            unresolved_secret: None,
             runtime_id: String::new(),
         };
         let s = serde_json::to_string(&original).unwrap();

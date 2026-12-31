@@ -109,18 +109,19 @@ That is the tolerance the split exists for: an optional field a newer
 control plane adds inside a nested config object is ignored and reported,
 instead of taking the whole row down.
 
-For **eleven** resources the read contract relaxes a requirement as well,
+For **twelve** resources the read contract relaxes a requirement as well,
 so a consumer that models the lenient set as "the strict set with
 `additionalProperties` stripped" is wrong about them:
 
 | resource | additionally relaxed on read |
 | --- | --- |
 | `api_key` | `McpAccess.allow` is not required; an `McpToolRef` entry needs neither half, and neither has to be non-empty; the write-path guards requiring `deny` beside `deny_ids` and `mcp_rate_limits` beside `mcp_rate_limits_by_id` are absent; the `tags` limits are absent (see `team`) |
-| `guardrail` | The `semantic` kind can omit an embedding model. Bedrock `aws_credentials` accepts `external_id` or `role_session_name` without `role_arn`. A stored `headroom` row can omit `api_base` and follows its compression failure policy. A disabled input `pii` row can carry the control plane's `headroom` settings object for rollback compatibility. |
+| `guardrail` | The `semantic` kind can omit an embedding model and carry an empty example. Bedrock `aws_credentials` accepts `external_id` or `role_session_name` without `role_arn`. A stored `headroom` row can omit `api_base` and follows its compression failure policy. A disabled input `pii` row can carry the control plane's `headroom` settings object for rollback compatibility. |
 | `mcp_policy` | `allow` is not required; the `McpToolRef` relaxations above apply here too, as does the absent `deny`-beside-`deny_ids` guard (its team-scope guard is on both sets) |
 | `mcp_server` | the label pattern (`name`) still forbids `__` and a trailing `_`, but not a `*` |
 | `observability_exporter` | `request_headers` / `upstream_response_headers` names are not checked (pattern, duplicates, refused credential and `set-cookie` names) — the gateway drops a refused name when capturing rather than the whole exporter |
 | `oidc_provider` | `tag_claims` is any object of strings, or `null` read as none: the key pattern, the non-empty path and the 32-entry cap are write-path limits, for the reason given under `team` — a row lost to one would stop the provider authenticating its callers |
+| `secret_store` | a configuration object besides the one `type` names is ignored, an address may lack its `http(s)://` scheme, and an `external_id` may come without `role_arn`: the row still names a store, and reads it cannot serve are reported one by one |
 | `team`, `user` | `tags` is any object of strings, or `null` read as no tags: the key pattern, the 1–128-character value length and the 32-entry cap are write-path limits, so a stored row stays loadable if a later release relaxes them — for an `api_key` a row lost to one would stop the key authenticating |
 | `budget` | the write schema requires `tag` only for scope `tag`, `scope_ref` for every other scope, and allows `exhausted_members` only for `team_member`. It requires `period_start` on any mark with `period_end`. The read schema relaxes those checks. A row without its target matches no request, and an end without a start marks no interval |
 | `usage_accounting` | `exclude_estimated_usage` is not required: a stored row without it loads with the switch off, which is the behaviour without the row |
@@ -146,7 +147,7 @@ required on **both** sets. A scriptless `custom` row screens nothing
 either way, so rejecting it is what makes it visible in
 `GET /status/config`'s `rejected[]`.
 
-These come from the eleven producers that take a `strict` flag in
+These come from the twelve producers that take a `strict` flag in
 `crates/aisix-core/src/models/schema.rs` and are deliberate.
 
 One consequence is registered rather than fixed: the gateway's own Admin

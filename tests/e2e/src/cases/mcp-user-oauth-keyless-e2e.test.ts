@@ -1,4 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
@@ -207,7 +210,12 @@ const claimsOf = (sub: string, team = "engineering") => ({
 
 async function awaitInteractive(serverUrl: string): Promise<void> {
   await waitConfigPropagation(async () => {
-    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" });
+    // The proxy only listens once its configuration has loaded.
+    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" }).catch((e: Error) => {
+      if ((e.cause as { code?: string } | undefined)?.code === "ECONNREFUSED") return undefined;
+      throw e;
+    });
+    if (res === undefined) return false;
     const location = res.headers.get("location");
     return res.status === 302 && location !== null && location.includes("/authorize") && location.includes("nonce=");
   });
@@ -647,8 +655,13 @@ describe("keyless sign-in on managed gateways", () => {
     if (stop.kind !== "page") throw new Error("expected the consent page");
     // A reload shows the same page, spending nothing at the provider.
     const exchanges = provider.tokenRequests.length;
+    // Another application's cookie on the same line is none of its business,
+    // whatever bytes it holds.
+    const foreign = { value: Buffer.from("\u5f20\u4e09").toString("latin1"), path: "/" };
+    browser.cookies = new Map([["name", foreign], ...browser.cookies]);
     const reloaded = await browser.request(stop.url);
     expect(reloaded.status).toBe(200);
+    browser.cookies.delete("name");
     expect(await reloaded.text()).toContain("Allow");
     expect(provider.tokenRequests.length).toBe(exchanges);
 
@@ -1425,6 +1438,40 @@ describe("keyless sessions follow the configuration on the next request", () => 
     await seed.update("oidc_providers", providerId, providerRow());
   });
 
+  test("a scope required after sign-in is asked of a session too, until it signs in again", async () => {
+    if (!etcdReachable) return;
+    await ownKey("scoped");
+    provider.claims = claimsOf("alice", "scoped");
+    upstream.user = "up-alice";
+    const before = await signInByHand(url());
+    await opened(before.access_token);
+
+    await seed.update("oidc_providers", providerId, { ...providerRow(), required_scopes: ["mcp:tools"] });
+    await refusedSoon(before.access_token);
+    const refresh = (token: string) =>
+      tokenRequest(url(), { grant_type: "refresh_token", refresh_token: token });
+    const refused = await refresh(before.refresh_token);
+    expect(refused.status).toBe(400);
+    expect(await oauthError(refused)).toBe("invalid_grant");
+
+    // Granted by name, or by a response that names no scope at all.
+    for (const granted of [undefined, null]) {
+      provider.grantedScope = granted;
+      const after = await signInByHand(url());
+      await opened(after.access_token);
+      const refreshed = await refresh(after.refresh_token);
+      expect(refreshed.status).toBe(200);
+      await opened(((await refreshed.json()) as { access_token: string }).access_token);
+    }
+    provider.grantedScope = undefined;
+
+    // The refused refresh spent nothing.
+    await seed.update("oidc_providers", providerId, providerRow());
+    await settled();
+    await opened(before.access_token);
+    expect((await refresh(before.refresh_token)).status).toBe(200);
+  });
+
   test("a second provider with login, or login on one that cannot use it, is a 500 at authorize", async () => {
     if (!etcdReachable) return;
     const second = await seed.createOidcProvider({
@@ -1925,4 +1972,63 @@ describe("relay mode, with no provider offering a login", () => {
       `Bearer resource_metadata="${app.proxyUrl}/.well-known/oauth-protected-resource/mcp/main"`,
     );
   });
+});
+
+describe("a login client secret read from a secret store", () => {
+  test("refuses the sign-in while the value is missing and uses it once it is there", async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    const cp = await startMockControlPlane();
+    const provider = await startMockOidcProvider({ clientSecret: "login-secret" });
+    const upstream = await new OAuthMcpUpstream().start();
+    const secrets = await mkdtemp(join(tmpdir(), "aisix-e2e-login-"));
+    let app: SpawnedApp | undefined;
+    try {
+      app = await spawnApp({
+        extra: { managed: cp.managed, secrets: { file_dir: secrets } },
+        awaitProxyListener: false,
+      });
+      const seed = new SeedClient(etcd, `${app.etcdPrefix}/${cp.envId}`);
+      const referring = { ...provider, clientSecret: "$secret://file/login" };
+      await seedEnvironment(seed, app.proxyUrl, referring, upstream, upstream);
+      const main = `${app.proxyUrl}/mcp/main`;
+      const authorize = async () => {
+        const res = await fetch(authorizeUrl(main), { redirect: "manual" });
+        return { status: res.status, text: await res.text(), location: res.headers.get("location") ?? "" };
+      };
+      // The server's row follows the login provider's.
+      const metadata = `${app.proxyUrl}/.well-known/oauth-protected-resource/mcp/main`;
+      await waitConfigPropagation(async () => (await fetch(metadata)).status === 200);
+      expect((await authorize()).text).toContain("mcp_oauth_misconfigured");
+
+      await writeFile(join(secrets, "login"), "login-secret\n");
+      await waitConfigPropagation(async () => (await authorize()).location.startsWith(provider.url));
+      provider.claims = claimsOf("alice");
+      await signInByHand(main);
+      expect(provider.tokenRequests.map((r) => r.client_secret)).toEqual(["login-secret"]);
+
+      // An MCP server missing its own secret still says how to sign in, so
+      // that clients keep what they have.
+      await seed.update("mcp_servers", randomUUID(), {
+        name: "unread",
+        type: "mcp",
+        url: upstream.mcpUrl,
+        auth_type: "oauth2_authorization_code",
+        client_id: "c",
+        secret: "$secret://file/absent",
+        authorization_url: `${upstream.url}/authorize`,
+        token_url: `${upstream.url}/token`,
+      });
+      const base = app.proxyUrl;
+      await waitConfigPropagation(
+        async () => (await fetch(`${base}/.well-known/oauth-protected-resource/mcp/unread`)).status === 200,
+      );
+    } finally {
+      await app?.exit();
+      await upstream.close();
+      await provider.close();
+      await cp.close();
+      await rm(secrets, { recursive: true });
+    }
+  }, 60_000);
 });

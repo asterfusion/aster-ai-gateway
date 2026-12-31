@@ -34,10 +34,11 @@ impl GuardrailEmbedder for StubEmbedder {
         texts: &[String],
         _cacheable: bool,
         _timeout: std::time::Duration,
+        _open: &tokio::sync::Semaphore,
     ) -> Result<Embedded, EmbedError> {
         Ok(Embedded {
             model: model_alias.to_string(),
-            vectors: texts.iter().map(|_| vec![1.0, 0.0]).collect(),
+            vectors: texts.iter().map(|_| Ok(vec![1.0, 0.0])).collect(),
         })
     }
 }

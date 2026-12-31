@@ -764,7 +764,7 @@ fn apply_guardrail_change(
                     .ok_or(AdminError::NotFound)?;
                 check_if_match_value(if_match.as_deref(), &current.value)?;
                 if let Some(obj) = value.as_object_mut() {
-                    obj.remove("id");
+                    obj.shift_remove("id");
                 }
             }
 

@@ -20,8 +20,11 @@ pub mod config;
 pub mod config_status;
 pub mod error;
 pub mod error_redaction;
+#[cfg(unix)]
+pub mod fd_limit;
 pub mod forwarded_headers;
 pub mod header_template;
+mod hex_lower;
 pub mod host;
 pub mod json;
 pub mod mcp_openapi;
@@ -35,10 +38,10 @@ pub mod wildcard;
 
 pub use config::{
     AdminConfig, AutoDumpConfig, CacheBackend, CacheConfig, ClientTypeRule, Config,
-    DebugListenerConfig, EtcdConfig, EtcdTlsConfig, HeapProfilingConfig, HistogramBucketsConfig,
-    ManagedConfig, ObservabilityConfig, ProxyConfig, ProxyListener, RateLimitBackend,
-    RateLimitConfig, RealIpConfig, RedisConnConfig, RedisMode, RequestIdConfig, TlsConfig,
-    TlsMinVersion, UpstreamTlsConfig, UrlRewriteRule, CREDENTIAL_HEADERS,
+    DebugListenerConfig, DownstreamConfig, EtcdConfig, EtcdTlsConfig, HeapProfilingConfig,
+    HistogramBucketsConfig, ManagedConfig, ObservabilityConfig, ProxyConfig, ProxyListener,
+    RateLimitBackend, RateLimitConfig, RealIpConfig, RedisConnConfig, RedisMode, RequestIdConfig,
+    TlsConfig, TlsMinVersion, UpstreamTlsConfig, UrlRewriteRule, CREDENTIAL_HEADERS,
 };
 pub use config_status::{
     hash_entries, AppliedSnapshot, ConfigMetricsView, ConfigRejectionSnapshot, ConfigState,
@@ -49,12 +52,14 @@ pub use error::{
     AdminError, AdminErrorEnvelope, BootstrapError, ProxyError, ProxyErrorEnvelope, RateLimitScope,
 };
 pub use forwarded_headers::{
-    client_header_forwardable, displaces_a_gateway_header, exact_match_only, exact_match_only_with,
-    forward_pattern_admits, forward_pattern_admits_with, header_forward_blocked,
-    resolve_forwarded_client_headers, CREDENTIAL_SLOT_HEADERS, GATEWAY_HEADER_PREFIX,
-    NEVER_FORWARD_FROM_CLIENT, NEVER_FORWARD_FROM_CLIENT_PREFIXES, NON_FORWARDABLE_HEADERS,
+    brings_api_credential, client_header_forwardable, displaces_a_gateway_header, exact_match_only,
+    exact_match_only_with, forward_pattern_admits, forward_pattern_admits_with,
+    header_forward_blocked, resolve_forwarded_client_headers, CREDENTIAL_SLOT_HEADERS,
+    GATEWAY_HEADER_PREFIX, NEVER_FORWARD_FROM_CLIENT, NEVER_FORWARD_FROM_CLIENT_PREFIXES,
+    NON_FORWARDABLE_HEADERS,
 };
 pub use header_template::{render_header_template, HeaderVars, HEADER_TEMPLATE_VARS};
+pub use hex_lower::hex_lower;
 pub use models::{
     validate_a2a_agent, validate_apikey, validate_cache_policy, validate_guardrail,
     validate_mcp_server, validate_model, validate_observability_exporter, validate_provider_key,
@@ -74,5 +79,5 @@ pub use models::{
 pub use resource::{Resource, ResourceEntry};
 pub use sched::{demote_current_thread, run_demoted};
 pub use similarity::{best_similarity, best_similarity_by, cosine_similarity};
-pub use snapshot::{PrepareSnapshot, ResourceTable, SnapshotHandle};
+pub use snapshot::{PrepareSnapshot, ResourceTable, Rows, SnapshotHandle};
 pub use version::{BUILD_VERSION, HEARTBEAT_VERSION};

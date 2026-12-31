@@ -7,7 +7,7 @@
 //! traffic into the shared error-translation path.
 
 /// Error surfaced by an [`crate::McpBridge`].
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum McpError {
     /// The upstream MCP session could not be established — DNS/TCP/TLS
     /// failure, the `initialize` handshake was rejected, or the URL/auth is
@@ -29,6 +29,11 @@ pub enum McpError {
     /// caller.
     #[error("upstream user authorization failed: {0}")]
     UserOAuth(UserOAuthError),
+
+    /// The server's credential could not be read from its secret store. The
+    /// text names the store and is for the caller too.
+    #[error("{0}")]
+    UnresolvedSecret(String),
 
     /// As [`McpError::Request`], for an upstream that answered `401` after the
     /// session opened, which is worth telling apart when the caller's token
@@ -135,6 +140,9 @@ impl McpError {
     pub fn tool_call_failure(&self) -> Option<ToolCallFailure> {
         match self {
             McpError::Upstream { failure, .. } => Some(failure.clone()),
+            McpError::UnresolvedSecret(reason) => {
+                Some(ToolCallFailure::CredentialUnavailable(reason.clone()))
+            }
             McpError::Unauthorized(_) => Some(ToolCallFailure::UpstreamStatus(401)),
             McpError::TokenExchange(error) => Some(ToolCallFailure::CredentialUnavailable(
                 error

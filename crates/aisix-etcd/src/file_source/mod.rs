@@ -28,11 +28,13 @@
 //! What is this module's own is the channel: reading the file, `${VAR}`
 //! interpolation of string scalars ([`yaml`]), and the conversion to keys.
 //! A problem there — an unreadable file, invalid YAML, an entry without a
-//! UUID `id`, two entries of one kind sharing an id, an unset variable —
+//! UUID `id`, two entries of one kind sharing an id, an unset variable, a
+//! `$secret://` reference that names no store ([`secret_refs`]) —
 //! means the file cannot be turned into a set of etcd rows at all, so it
 //! fails the load as a whole: at boot the gateway does not start, and on
 //! a SIGHUP reload the previous configuration keeps serving.
 
+mod secret_refs;
 mod yaml;
 
 pub use yaml::EnvLookup;
@@ -123,7 +125,11 @@ pub fn read_file(path: &Path, revision: i64) -> Result<Vec<RawEntry>, FileErrors
     let label = path.display().to_string();
     let contents = std::fs::read_to_string(path).map_err(|e| FileErrors {
         file: label.clone(),
-        errors: vec![file_error(format!("cannot read file: {e}"))],
+        errors: vec![file_error(if e.kind() == std::io::ErrorKind::InvalidData {
+            "file is not valid UTF-8".to_string()
+        } else {
+            format!("{UNREADABLE}: {e}")
+        })],
         source_hash: None,
     })?;
     read_str(&contents, &label, revision, &|name| {
@@ -134,6 +140,9 @@ pub fn read_file(path: &Path, revision: i64) -> Result<Vec<RawEntry>, FileErrors
         e
     })
 }
+
+/// How the report of a file that could not be opened or read begins.
+const UNREADABLE: &str = "cannot read file";
 
 fn file_error(message: String) -> ChannelError {
     ChannelError {
@@ -154,7 +163,7 @@ pub fn read_str(
         errors,
         source_hash: None,
     };
-    let docs = YamlLoader::load_from_str(contents)
+    let docs = YamlLoader::load_from_str(contents.strip_prefix('\u{feff}').unwrap_or(contents))
         .map_err(|e| fail(vec![file_error(format!("YAML parse error: {e}"))]))?;
     let root = match docs.as_slice() {
         [] => return Err(fail(vec![file_error("file is empty".into())])),
@@ -229,6 +238,8 @@ pub fn read_str(
         ))),
     }
 
+    errors.extend(secret_refs::check(&entries));
+
     if errors.is_empty() {
         // Key order, as etcd returns a range: rows sharing a name then
         // resolve the same way from a file as from etcd, and the same way
@@ -281,7 +292,7 @@ fn read_kind(
         };
         // Only the canonical spelling: references match ids as strings, so
         // `ABC…` or `{abc…}` would name a different resource than `abc…`.
-        let id = match doc.remove("id") {
+        let id = match doc.shift_remove("id") {
             Some(Value::String(id))
                 if uuid::Uuid::try_parse(&id).is_ok_and(|u| u.hyphenated().to_string() == id) =>
             {
@@ -465,6 +476,8 @@ impl FileConfigProvider {
                     || e.message.starts_with("duplicate id")
                 {
                     "bad_key"
+                } else if e.message.starts_with(UNREADABLE) {
+                    "fetch"
                 } else {
                     "non_json"
                 }
@@ -515,6 +528,14 @@ impl ConfigProvider for FileConfigProvider {
         self.read_blocking()
             .await
             .map_err(|report| ProviderError::File(report.to_string()))
+    }
+
+    fn unchanged_since(&self, revision: i64) -> bool {
+        self.last_read
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|(_, read)| *read == revision)
     }
 
     async fn watch(

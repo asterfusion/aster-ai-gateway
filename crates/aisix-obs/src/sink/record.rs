@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::truncate::{omit_base64_media_in_json, truncate_content, truncate_sse};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::truncate::{truncate_content, truncate_sse, truncate_without_media};
 use crate::usage::UsageEvent;
 
 /// Current canonical event schema version, emitted on every [`SinkRecord`]
@@ -45,12 +47,19 @@ pub struct SinkContent {
     pub max_bytes: Option<usize>,
     /// The response as structured parts, for the encoders that report them
     /// through [`SinkContent::encode`]. `None` when it was not captured that
-    /// way.
+    /// way. Shared by every exporter's record of the event.
     #[serde(skip)]
-    pub output: Option<crate::output::OutputCapture>,
+    pub output: Option<Arc<crate::output::OutputCapture>>,
 }
 
 impl SinkContent {
+    /// The memory the captured text takes.
+    fn held_bytes(&self) -> usize {
+        self.prompt.capacity()
+            + self.response.capacity()
+            + self.output.as_ref().map_or(0, |output| output.text_bytes())
+    }
+
     /// Build captured content, truncating `prompt` and `response` to at most
     /// `max_bytes` each. Oversized valid JSON is reduced structurally so it
     /// stays valid JSON; other text is cut on a UTF-8 char boundary (see
@@ -98,6 +107,8 @@ pub(crate) struct ContentEncoding<'a> {
     pub tool_call_result: Option<&'a str>,
     pub raw_prompt: Option<&'a str>,
     pub raw_response: Option<&'a str>,
+    /// Something the caller sent or received is missing from the fields above.
+    pub truncated: bool,
 }
 
 impl ContentEncoding<'_> {
@@ -123,7 +134,14 @@ impl ContentEncoding<'_> {
 }
 
 pub(crate) fn is_mcp(event: &UsageEvent) -> bool {
-    event.operation == "mcp" || event.inbound_protocol == "mcp"
+    speaks(event, "mcp")
+}
+
+/// Whether the event is a call over `protocol`. A model call the gateway made
+/// on such a request's behalf only shares the request's inbound protocol.
+pub(crate) fn speaks(event: &UsageEvent, protocol: &str) -> bool {
+    event.internal_call_purpose.is_none()
+        && (event.operation == protocol || event.inbound_protocol == protocol)
 }
 
 impl SinkContent {
@@ -135,10 +153,11 @@ impl SinkContent {
         let response_whole = !self.response.is_empty() && !self.response_truncated;
         // The structured parts stand on their own completeness, not the flat
         // text's: they hold reasoning and tool calls the text never carried.
-        let output = self.output.as_ref().filter(|o| !o.truncated);
+        let output = self.output.as_deref().filter(|o| !o.truncated);
         let mut enc = ContentEncoding {
             raw_prompt: (!self.prompt.is_empty()).then_some(self.prompt.as_str()),
             raw_response: (!self.response.is_empty()).then_some(self.response.as_str()),
+            truncated: self.truncated,
             ..Default::default()
         };
         if is_mcp(event) {
@@ -176,6 +195,13 @@ impl SinkContent {
                 enc.structured.output_messages = Some(output);
                 enc.raw_response = None;
             }
+            // The flat text has no tool calls and no reasoning, and neither do
+            // messages made from it because the output was cut.
+            if let (true, Some(output)) = (include_output, &self.output) {
+                let left_out =
+                    enc.structured.output_messages.is_none() && output.is_more_than_text();
+                enc.truncated |= output.truncated || left_out;
+            }
         }
         enc
     }
@@ -193,7 +219,9 @@ impl SinkContent {
 /// reach the control plane.
 #[derive(Debug, Clone)]
 pub struct CapturedContent {
-    pub prompt: String,
+    /// Shared, because a request holds it for a possible failure row and for
+    /// its result alike.
+    pub prompt: Arc<str>,
     pub response: String,
     pub truncated: bool,
     /// Which side the capture cap cut; `truncated` is their OR.
@@ -202,7 +230,7 @@ pub struct CapturedContent {
     pub(crate) response_format: ResponseFormat,
     /// The response as structured parts ([`crate::output`]), when the
     /// surface captures it that way.
-    pub output: Option<crate::output::OutputCapture>,
+    pub output: Option<Arc<crate::output::OutputCapture>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -223,12 +251,11 @@ impl ResponseFormat {
 impl CapturedContent {
     /// Attach the response's structured parts.
     pub fn with_output(mut self, output: Option<crate::output::OutputCapture>) -> Self {
-        self.output = output;
+        self.output = output.map(Arc::new);
         self
     }
 
-    /// Set the response of a failure row, under the same cap and cut rule as
-    /// [`Self::new`].
+    /// Set the response, under the same cap and cut rule as [`Self::new`].
     pub fn with_response(self, response: &str, max_bytes: usize) -> Self {
         self.with_response_format(response, max_bytes, ResponseFormat::Text)
     }
@@ -291,11 +318,10 @@ impl CapturedContent {
     /// over the cap. A prompt that is not JSON has no fields to recognise and is
     /// only truncated.
     pub fn new(prompt: &str, response: &str, max_bytes: usize) -> Self {
-        let prompt = omit_base64_media_in_json(prompt);
-        let (prompt, p_cut) = truncate_content(&prompt, max_bytes);
+        let (prompt, p_cut) = truncate_without_media(prompt, max_bytes);
         let (response, r_cut) = truncate_content(response, max_bytes);
         Self {
-            prompt: prompt.into_owned(),
+            prompt: prompt.into(),
             response: response.into_owned(),
             truncated: p_cut || r_cut,
             prompt_truncated: p_cut,
@@ -315,11 +341,17 @@ pub struct SinkRecord {
     /// Canonical schema version. See [`SCHEMA_VERSION`].
     pub schema_version: &'static str,
     /// The per-request metadata (flattened into the record on the wire).
-    #[serde(flatten)]
-    pub usage: UsageEvent,
+    /// Shared by every exporter's record of the event.
+    #[serde(flatten, serialize_with = "serialize_shared")]
+    pub usage: Arc<UsageEvent>,
     /// Opt-in captured content; omitted entirely under `metadata_only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<SinkContent>,
+    /// Why the captured content was left out of this record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_omitted: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) content_queue_permit: Option<Arc<OwnedSemaphorePermit>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sse_summary: Option<crate::sse_diagnostics::SsePairSummary>,
     #[serde(
@@ -332,7 +364,7 @@ pub struct SinkRecord {
     #[serde(skip)]
     pub(crate) sse_tail_fallback: Option<Arc<crate::sse_diagnostics::SseCapture>>,
     #[serde(skip)]
-    pub(crate) sse_queue_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub(crate) sse_queue_permit: Option<Arc<OwnedSemaphorePermit>>,
     /// The event's span snapshot (AISIX-Cloud#1279): ids + boundaries
     /// frozen at emission time, so the encoder — which runs inside the
     /// delivery retry loop — reproduces byte-identical ids on every retry.
@@ -360,6 +392,58 @@ pub struct SinkRecord {
 }
 
 impl SinkRecord {
+    /// Hold room in `quota`, of `limit` bytes, for the captured content for as
+    /// long as the record lives, or leave the content out when there is none.
+    /// Content larger than the whole quota is admitted alone. `false` when the
+    /// content was left out.
+    pub(super) fn reserve_content(
+        self: &mut Arc<Self>,
+        quota: &Arc<Semaphore>,
+        limit: usize,
+    ) -> bool {
+        let Some(content) = &self.content else {
+            return true;
+        };
+        let permits = content.held_bytes().min(limit) as u32;
+        let permit = Arc::clone(quota).try_acquire_many_owned(permits);
+        let record = Arc::make_mut(self);
+        match permit {
+            Ok(permit) => {
+                record.content_queue_permit = Some(Arc::new(permit));
+                true
+            }
+            Err(_) => {
+                record.content = None;
+                record.content_omitted = Some("queue_capacity");
+                false
+            }
+        }
+    }
+
+    /// About how large this record is once encoded: the event itself, and the
+    /// captured content escaped into JSON inside a JSON value.
+    pub(crate) fn encoded_bytes(&self) -> usize {
+        fn escaped(text: &str) -> usize {
+            // A count that fits a byte is added up for many bytes at once.
+            let in_run = |run: &[u8]| {
+                run.iter()
+                    .map(|b| u8::from(matches!(b, b'"' | b'\\' | 0..0x20)))
+                    .sum::<u8>()
+            };
+            let escapes = text.as_bytes().chunks(255).map(in_run);
+            text.len() + 3 * escapes.map(usize::from).sum::<usize>()
+        }
+        let content = self.content.as_ref().map_or(0, |content| {
+            let output = content
+                .output
+                .as_ref()
+                .map_or(0, |output| output.text_bytes() * 3 / 2);
+            // The structured output carries the same text as the flat one.
+            escaped(&content.prompt) + escaped(&content.response).max(output)
+        });
+        8 * 1024 + 2 * self.sse_wire_bytes() + content
+    }
+
     pub(crate) fn sse_wire_bytes(&self) -> usize {
         self.sse_capture
             .as_ref()
@@ -391,11 +475,13 @@ impl SinkRecord {
     }
 
     /// Build a metadata-only record (no content captured).
-    pub fn metadata_only(usage: UsageEvent) -> Self {
+    pub fn metadata_only(usage: impl Into<Arc<UsageEvent>>) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            usage,
+            usage: usage.into(),
             content: None,
+            content_omitted: None,
+            content_queue_permit: None,
             sse_summary: None,
             sse_capture: None,
             sse_binding: None,
@@ -440,6 +526,13 @@ impl SinkRecord {
         self.trace = trace;
         self
     }
+}
+
+fn serialize_shared<S: serde::Serializer>(
+    usage: &Arc<UsageEvent>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    usage.as_ref().serialize(serializer)
 }
 
 fn serialize_shared_capture<S: serde::Serializer>(
@@ -641,7 +734,7 @@ mod tests {
     #[test]
     fn captured_content_new_bounds_each_field() {
         let cc = CapturedContent::new("hello", "world", 128);
-        assert_eq!(cc.prompt, "hello");
+        assert_eq!(&*cc.prompt, "hello");
         assert_eq!(cc.response, "world");
         assert!(!cc.truncated);
 

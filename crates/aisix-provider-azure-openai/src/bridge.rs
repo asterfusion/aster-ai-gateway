@@ -31,7 +31,6 @@ use reqwest::{header, Client, StatusCode};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
     apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
@@ -40,7 +39,10 @@ use aisix_provider_openai::wire::{
     build_request, embed_request_body, embed_response_into, messages_with_system_policy,
     response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
-    OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    OpenAiEmbedResponse, OpenAiRequest, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+};
+use aisix_provider_openai::{
+    close_strict_response_format_schema, request_bytes, unrewritten_chat_body, WithModel,
 };
 
 use crate::aad_token_mint::TokenMinter;
@@ -166,8 +168,17 @@ impl AzureOpenAiBridge {
         self
     }
 
-    async fn resolve_auth(&self, ctx: &BridgeContext) -> Result<AzureCredential, BridgeError> {
-        resolve_credential_with(&ctx.provider_key.api_key, &self.token_minter).await
+    /// The credential for this request, and how long it took to get: the
+    /// upstream call gets what is left of the deadline.
+    async fn resolve_auth(
+        &self,
+        ctx: &BridgeContext,
+    ) -> Result<(AzureCredential, Duration), BridgeError> {
+        let started = Instant::now();
+        let credential =
+            resolve_credential_with(&ctx.provider_key.api_key, &self.token_minter, ctx.deadline)
+                .await?;
+        Ok((credential, started.elapsed()))
     }
 }
 
@@ -570,22 +581,31 @@ static SHARED_TOKEN_MINTER: std::sync::LazyLock<TokenMinter> =
 
 /// Resolve an Azure Provider Key secret into the credential to send, minting
 /// (or reusing a cached) Entra ID token for the client-credentials shape.
-pub async fn resolve_credential(secret: &str) -> Result<AzureCredential, BridgeError> {
-    resolve_credential_with(secret, &SHARED_TOKEN_MINTER).await
+/// Waiting for a token past `deadline` is a [`BridgeError::Timeout`].
+pub async fn resolve_credential(
+    secret: &str,
+    deadline: Option<Duration>,
+) -> Result<AzureCredential, BridgeError> {
+    resolve_credential_with(secret, &SHARED_TOKEN_MINTER, deadline).await
 }
 
 async fn resolve_credential_with(
     secret: &str,
     minter: &TokenMinter,
+    deadline: Option<Duration>,
 ) -> Result<AzureCredential, BridgeError> {
-    match AzureSecret::parse(secret)? {
-        AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
-        AzureSecret::Aad(creds) => minter.get_token(&creds).await.map(AzureCredential::Bearer),
-        AzureSecret::DefaultChain { client_id } => minter
-            .get_default_chain_token(client_id.as_deref())
-            .await
-            .map(AzureCredential::Bearer),
-    }
+    let secret = AzureSecret::parse(secret)?;
+    with_deadline(deadline, Instant::now(), async {
+        match secret {
+            AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
+            AzureSecret::Aad(creds) => minter.get_token(&creds).await.map(AzureCredential::Bearer),
+            AzureSecret::DefaultChain { client_id } => minter
+                .get_default_chain_token(client_id.as_deref())
+                .await
+                .map(AzureCredential::Bearer),
+        }
+    })
+    .await
 }
 
 /// Pull the upstream deployment name off the BridgeContext. Azure
@@ -664,6 +684,34 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
     }
     view.kind = view.code.clone();
     Some(view)
+}
+
+/// The wire bytes of a chat request, and whether it is a translated one
+/// with an instruction after its opening messages.
+fn chat_body(
+    req: &ChatFormat,
+    typed: OpenAiRequest<'_>,
+    ctx: &BridgeContext,
+) -> Result<(bytes::Bytes, bool), BridgeError> {
+    let key = &ctx.provider_key;
+    if let Some(body) = unrewritten_chat_body(req, typed.clone(), true, key) {
+        ctx.note_chat_audio_format(req.extra.get("audio"));
+        return body;
+    }
+    let (outbound, messages_field) = prepare_outbound_body(
+        &typed,
+        req.gateway_strict_schema,
+        true,
+        key.request.as_ref(),
+        key.response.as_ref(),
+    )?;
+    ctx.note_chat_audio_format(outbound.get("audio"));
+    let body = aisix_gateway::json_body(&outbound)
+        .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+    Ok((
+        body,
+        translated_chat_has_mid_instruction(req, &outbound, messages_field),
+    ))
 }
 
 /// Apply RequestOverrides + ResponseOverrides flag-driven body
@@ -762,7 +810,7 @@ fn build_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    apply_request_headers(&mut headers, hdr).note_auth_source(auth_name.as_str());
+    apply_request_headers(&mut headers, hdr, auth_name.as_str());
     Ok(headers)
 }
 
@@ -789,7 +837,7 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -806,7 +854,7 @@ impl Bridge for AzureOpenAiBridge {
         // Resolve auth BEFORE entering the request future so AAD
         // mint failures surface as a direct Err return rather than
         // a transport timeout. api-key path is a no-op string copy.
-        let auth = self.resolve_auth(ctx).await?;
+        let (auth, token_wait) = self.resolve_auth(ctx).await?;
         // Azure expects the deployment name in the URL path; the JSON
         // body's `model` field is ignored by Azure (or echoed back).
         // We still set it to the deployment name for log-trace clarity
@@ -815,20 +863,7 @@ impl Bridge for AzureOpenAiBridge {
             let messages =
                 messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, false);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                true,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            let body = aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-            (
-                body,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -841,7 +876,7 @@ impl Bridge for AzureOpenAiBridge {
         )
         .await?;
         let deadline = outbound.separate_provider_deadline(ctx.deadline);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
@@ -862,9 +897,12 @@ impl Bridge for AzureOpenAiBridge {
             // `#[serde(default)]` on optional fields and does NOT set
             // `deny_unknown_fields`, so the extension fields pass
             // through transparently without breaking deserialization.
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::AzureOpenAI,
+                started,
+            )
+            .await?;
             Ok(response_into_chat_response_from(
                 parsed,
                 &ctx.provider_key_id,
@@ -904,29 +942,21 @@ impl Bridge for AzureOpenAiBridge {
                 .or_insert_with(|| "search_document".into());
             (
                 cohere_endpoint_url(&ctx.provider_key_id, key, CohereOperation::Embed)?,
-                body,
+                aisix_gateway::json_body(&body)
+                    .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
                 Some(encoding),
             )
         } else {
             (
                 self.resolve_url(ctx, deployment, AzureOperation::Embeddings)?,
-                prepare_outbound_body(
-                    &embed_request_body(req, deployment),
-                    false,
-                    false,
-                    key.request.as_ref(),
-                    key.response.as_ref(),
-                )?
-                .0,
+                request_bytes(&embed_request_body(req, deployment), key)?,
                 None,
             )
         };
-        let body = aisix_gateway::json_body(&body)
-            .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         let client = self.client_for(ctx);
         let started = Instant::now();
         with_deadline(ctx.deadline, started, async move {
-            let auth = self.resolve_auth(ctx).await?;
+            let (auth, _) = self.resolve_auth(ctx).await?;
             let auth = if encoding.is_some() {
                 (header::AUTHORIZATION, cohere_auth_header(&auth)?)
             } else {
@@ -939,7 +969,7 @@ impl Bridge for AzureOpenAiBridge {
                 .body(body)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
@@ -949,13 +979,17 @@ impl Bridge for AzureOpenAiBridge {
                 let parsed: crate::cohere::EmbedResponse = aisix_gateway::decode_success_body(
                     resp,
                     aisix_gateway::UpstreamWire::AzureOpenAI,
+                    started,
                 )
                 .await?;
                 return parsed.into_openai(deployment, encoding);
             }
-            let parsed: OpenAiEmbedResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI)
-                    .await?;
+            let parsed: OpenAiEmbedResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::AzureOpenAI,
+                started,
+            )
+            .await?;
             Ok(embed_response_into(parsed))
         })
         .await
@@ -973,27 +1007,12 @@ impl Bridge for AzureOpenAiBridge {
         let deployment = upstream_model(ctx)?;
         let op = AzureOperation::ImageGenerations;
         let url = self.resolve_url(ctx, deployment, op)?;
-        let auth = self.resolve_auth(ctx).await?;
-        let mut outbound = body.clone();
-        if let Some(obj) = outbound.as_object_mut() {
-            if op.sends_body_model(&ctx.provider_key) {
-                obj.insert("model".to_string(), Value::String(deployment.to_string()));
-            } else {
-                obj.remove("model");
-            }
-        }
-        let (outbound, _) = prepare_outbound_body(
-            &outbound,
-            false,
-            false,
-            ctx.provider_key.request.as_ref(),
-            ctx.provider_key.response.as_ref(),
-        )?;
-        let outbound = aisix_gateway::json_body(&outbound)
-            .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+        let (auth, token_wait) = self.resolve_auth(ctx).await?;
+        let model = op.sends_body_model(&ctx.provider_key).then_some(deployment);
+        let outbound = request_bytes(&WithModel { body, model }, &ctx.provider_key)?;
         let headers = build_request_headers(&auth, &ctx.request_id, false, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
         with_deadline(ctx.deadline, started, async move {
             let resp = url
                 .post_on(&client)
@@ -1001,13 +1020,18 @@ impl Bridge for AzureOpenAiBridge {
                 .body(outbound)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
                 return Err(map_http_error(status, resp).await);
             }
-            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI).await
+            aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::AzureOpenAI,
+                started,
+            )
+            .await
         })
         .await
     }
@@ -1017,7 +1041,7 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -1029,25 +1053,12 @@ impl Bridge for AzureOpenAiBridge {
         let _ = wire::reserved_auth_headers();
 
         // See chat() — resolve auth before the request future.
-        let auth = self.resolve_auth(ctx).await?;
+        let (auth, token_wait) = self.resolve_auth(ctx).await?;
         let (body, has_mid_instruction) = {
             let messages =
                 messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, true);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                true,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            let body = aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-            (
-                body,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -1059,7 +1070,7 @@ impl Bridge for AzureOpenAiBridge {
             deployment,
         )
         .await?;
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         let resp =
             with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
@@ -1135,9 +1146,15 @@ where
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => break 'outer,
+                    SseEvent::Done => {
+                        aisix_gateway::read_out(stream);
+                        break 'outer;
+                    }
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
+                        if is_prompt_filter_frame(&parsed) {
+                            continue;
+                        }
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
                             yield chunk;
                         }
@@ -1155,6 +1172,19 @@ where
             Some(SseEvent::Done) | None => {}
         }
     }
+}
+
+/// Azure opens a stream with a frame that carries only the prompt's content
+/// filter results: no id, no model, no choices. It is not part of the
+/// answer, and a client that takes the answer's id and model from the first
+/// chunk would take the empty ones.
+fn is_prompt_filter_frame(chunk: &OpenAiStreamChunk) -> bool {
+    chunk.id.is_empty()
+        && chunk.usage.is_none()
+        && chunk
+            .choices
+            .as_ref()
+            .is_some_and(|choices| choices.is_empty())
 }
 
 fn parse_stream_chunk(
@@ -2540,6 +2570,8 @@ mod tests {
         let sse_body = concat!(
             // chunk 1 — top-level prompt_filter_results + empty choices (Azure prelude)
             "data: {\"id\":\"x\",\"model\":\"gpt4o-prod\",\"prompt_filter_results\":[{\"prompt_index\":0,\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}}}],\"choices\":[]}\n\n",
+            // The same prelude as Azure sends it, with no id and no model.
+            "data: {\"id\":\"\",\"model\":\"\",\"prompt_filter_results\":[],\"choices\":[]}\n\n",
             // chunk 2 — content delta with per-choice content_filter_results
             "data: {\"id\":\"x\",\"model\":\"gpt4o-prod\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}},\"finish_reason\":null}]}\n\n",
             // chunk 3 — content delta with finish_reason
@@ -2581,6 +2613,7 @@ mod tests {
             chunks.len() >= 3,
             "expected at least 3 chunks (incl. Azure prelude); got {chunks:?}"
         );
+        assert!(chunks.iter().all(|c| c.id == "x"), "{chunks:?}");
         let content_chunk = chunks
             .iter()
             .find(|c| c.delta.content.as_deref() == Some("hello"))

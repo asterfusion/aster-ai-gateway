@@ -145,8 +145,8 @@ impl InboundUserAgent {
     ) -> Self {
         let value = headers
             .get(axum::http::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| crate::chat::sanitize_tag(s.to_string()))
+            .map(|v| String::from_utf8_lossy(v.as_bytes()))
+            .map(|s| crate::chat::sanitize_tag(s.into_owned()))
             .unwrap_or_default();
         let client_type = classifier.classify(&value).to_owned();
         Self { value, client_type }
@@ -243,6 +243,9 @@ pub(crate) fn capture_request_headers(
 /// `set-cookie` on the response side. A stored row may predate a tightening
 /// of those rules, and it still loads (the read schema leaves them out), so
 /// this is where they hold.
+///
+/// `sec-websocket-protocol` is left out here alone: the write path admits it,
+/// but a browser opening `/v1/realtime` sends its API key in it.
 pub(crate) fn exported_header_names(
     snap: &aisix_core::AisixSnapshot,
     response: bool,
@@ -254,11 +257,12 @@ pub(crate) fn exported_header_names(
             })
             && !aisix_core::forwarded_headers::CREDENTIAL_SLOT_HEADERS.contains(&name.as_str())
             && name.as_str() != aisix_core::forwarded_headers::GATEWAY_CREDENTIAL_HEADER
+            && name.as_str() != "sec-websocket-protocol"
             && (!response || name.as_str() != "set-cookie")
     };
     let mut names: Vec<String> = snap
         .observability_exporters
-        .entries()
+        .rows()
         .iter()
         .filter(|e| e.value.enabled)
         .flat_map(|e| {
@@ -292,6 +296,32 @@ pub(crate) fn source_ip_from_parts(parts: &Parts, cfg: &ResolvedRealIp) -> Strin
         .unwrap_or_default()
 }
 
+/// Where a request came from, as its usage event records it, for the routes
+/// that build no [`ClientContext`] (`/mcp`, `/a2a`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClientOrigin {
+    pub(crate) source_ip: String,
+    pub(crate) user_agent: String,
+    /// See [`capture_request_headers`].
+    pub(crate) request_headers: BTreeMap<String, String>,
+}
+
+impl ClientOrigin {
+    pub(crate) fn of(
+        parts: &Parts,
+        state: &ProxyState,
+        snapshot: &aisix_core::AisixSnapshot,
+    ) -> Self {
+        Self {
+            source_ip: source_ip_from_parts(parts, &state.real_ip),
+            user_agent: crate::attribution::user_agent()
+                .map(|ua| ua.value.clone())
+                .unwrap_or_default(),
+            request_headers: capture_request_headers(&parts.headers, snapshot),
+        }
+    }
+}
+
 #[axum::async_trait]
 impl<S> FromRequestParts<S> for ClientContext
 where
@@ -318,10 +348,11 @@ where
 
         let routing_tags = parts
             .headers
-            .get(ROUTING_TAGS_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(parse_routing_tags)
-            .unwrap_or_default();
+            .get_all(ROUTING_TAGS_HEADER)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(parse_routing_tags)
+            .collect();
 
         let request_id = parts
             .extensions
@@ -406,21 +437,21 @@ pub(crate) fn ip_in_cidrs(source_ip: &str, cidrs: &[String]) -> bool {
     };
     cidrs
         .iter()
-        .filter_map(|cidr| cidr.parse::<ipnet::IpNet>().ok())
+        .filter_map(|range| aisix_core::models::parse_ip_range(range))
         .any(|net| net.contains(&ip))
 }
 
 #[cfg(test)]
 mod tests {
-    /// A stored exporter may name a header the write path refuses; the
-    /// capture drops it rather than recording a credential.
+    /// A stored exporter may name a header the write path refuses: a
+    /// credential is never captured, an uppercase name is the header it names.
     #[test]
-    fn exported_header_names_drop_what_the_write_path_refuses() {
+    fn exported_header_names_drop_credentials_and_ignore_case() {
         let snap = aisix_core::AisixSnapshot::new();
         let exporter: aisix_core::ObservabilityExporter =
             serde_json::from_value(serde_json::json!({
                 "name": "x", "kind": "otlp_http", "endpoint": "https://x",
-                "request_headers": ["x-sub-user", "authorization", "x-aisix-api-key", "X-Upper", "x-sub-user"],
+                "request_headers": ["x-sub-user", "authorization", "x-aisix-api-key", "X-Upper", "x-sub-user", "sec-websocket-protocol"],
                 "upstream_response_headers": ["x-region", "set-cookie", "x-api-key"],
             }))
             .unwrap();
@@ -428,7 +459,7 @@ mod tests {
             .insert(aisix_core::ResourceEntry::new("e1", exporter, 1));
         assert_eq!(
             exported_header_names(&snap, false),
-            vec!["x-sub-user".to_string()]
+            vec!["x-sub-user".to_string(), "x-upper".to_string()]
         );
         assert_eq!(
             exported_header_names(&snap, true),

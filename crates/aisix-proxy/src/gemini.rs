@@ -5,17 +5,21 @@ mod response;
 
 use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse, GeminiAction};
 use aisix_obs::{CapturedContent, OutputCollector, OutputWire};
-use axum::response::sse::Event;
+use axum::response::sse::{Event, KeepAlive};
 use axum::{
     extract::{FromRequestParts, State},
     http::Method,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde_json::{json, Value};
 
-use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyState};
+use crate::{
+    auth::AuthenticatedKey, client_ip::ClientContext, json::Json, usage_attr::CapturedRequest,
+    ProxyError, ProxyState,
+};
 
+/// Labels name the method, not the API version the caller's path spells:
+/// `/v1/models/{model}:{method}` is the same endpoint as `/v1beta/models/…`.
 pub(crate) const ENDPOINT: &str = "/v1beta/models/:model:generateContent";
 pub(crate) const STREAM_ENDPOINT: &str = "/v1beta/models/:model:streamGenerateContent";
 pub(crate) const COUNT_ENDPOINT: &str = "/v1beta/models/:model:countTokens";
@@ -37,7 +41,10 @@ pub(crate) fn unsupported_target() -> ProxyError {
 /// gateway serves. Every reader of such a path goes through here, so a
 /// method served by one is reserved, authenticated and labelled by all.
 pub(crate) fn path(path: &str) -> Option<(&str, GeminiAction)> {
-    let model_action = if let Some(short) = path.strip_prefix("/v1beta/models/") {
+    let model_action = if let Some(short) = path
+        .strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))
+    {
         short
     } else {
         let mut segments = path.strip_prefix("/v1beta1/projects/")?.splitn(7, '/');
@@ -72,7 +79,7 @@ pub(crate) async fn entry(
 ) -> Response {
     use axum::extract::FromRequest;
     let (mut parts, raw_body) = req.into_parts();
-    let started = std::time::Instant::now();
+    let started = crate::attribution::request_started();
     let route = path(parts.uri.path()).map(|(m, s)| (m.to_owned(), s));
     let Some((model, action)) = route.filter(|_| parts.method == Method::POST) else {
         let client = ClientContext::from_request_parts(&mut parts, &state)
@@ -184,10 +191,11 @@ pub(crate) async fn entry(
             );
         }
     };
-    let body = match action {
+    let mut body = match action {
         GeminiAction::CountTokens => request::counted_request(body),
         GeminiAction::Generate | GeminiAction::Stream => body,
     };
+    request::list_parts(&mut body);
     let chat = match request::translate(model, stream, &body) {
         Ok(r) => r,
         Err(e) => return reject_with_usage(&state.snapshot.load(), e, Some(&body)),
@@ -253,6 +261,17 @@ impl Wire {
         }
     }
 
+    /// The heartbeat of a stream on this wire.
+    pub(crate) fn keep_alive(self, interval: std::time::Duration) -> KeepAlive {
+        let keep_alive = KeepAlive::new().interval(interval);
+        match self {
+            Self::OpenAi => keep_alive,
+            Self::Converted { .. } | Self::Native => {
+                keep_alive.event(Event::default().data(crate::sse_keepalive::GEMINI_HEARTBEAT_DATA))
+            }
+        }
+    }
+
     pub(crate) fn for_attempt(self, ctx: &aisix_gateway::BridgeContext) -> Self {
         match self {
             Self::Converted { .. } => Self::Converted {
@@ -269,15 +288,11 @@ impl Wire {
         now: i64,
         resp: ChatResponse,
         req: &ChatFormat,
-        content_cap: Option<u32>,
+        capture: Option<&CapturedRequest>,
     ) -> (Response, Option<CapturedContent>) {
-        let capture = content_cap.map(|cap| {
-            let content = CapturedContent::new(
-                &crate::chat::captured_request_json(req),
-                &resp.message.content_str(),
-                cap as usize,
-            );
-            (content, cap)
+        let capture = capture.map(|request| {
+            let text = crate::chat::answer_with_refusal(&resp.message);
+            (request.clone().answered(&text), request.cap)
         });
         let body = match self {
             Self::OpenAi => {
@@ -310,7 +325,7 @@ impl Wire {
         let content = capture.map(|(c, cap)| {
             c.with_output(Some(OutputCollector::from_body(
                 OutputWire::Gemini,
-                cap as usize,
+                cap,
                 &body,
             )))
         });
@@ -324,21 +339,18 @@ impl Wire {
 pub(crate) fn native_unary(
     raw: Vec<u8>,
     resp: ChatResponse,
-    req: &ChatFormat,
-    content_cap: Option<u32>,
+    capture: Option<&CapturedRequest>,
 ) -> (Response, Option<CapturedContent>) {
     let body = native::render_body(raw, &resp);
-    let content = content_cap.map(|cap| {
-        CapturedContent::new(
-            &crate::chat::captured_request_json(req),
-            &resp.message.content_str(),
-            cap as usize,
-        )
-        .with_output(
-            serde_json::from_slice(&body)
-                .ok()
-                .map(|v| OutputCollector::from_body(OutputWire::Gemini, cap as usize, &v)),
-        )
+    let content = capture.map(|request| {
+        request
+            .clone()
+            .answered(&resp.message.content_str())
+            .with_output(
+                serde_json::from_slice(&body)
+                    .ok()
+                    .map(|v| OutputCollector::from_body(OutputWire::Gemini, request.cap, &v)),
+            )
     });
     let response = (
         [(
@@ -370,11 +382,10 @@ impl Encoder {
             Wire::Converted { audio_mime, origin } => (audio_mime, origin),
             Wire::Native => (None, None),
             Wire::OpenAi => {
-                return Some(
-                    Event::default()
-                        .json_data(openai)
-                        .expect("serializable chat chunk"),
-                )
+                // Not `Event::json_data`: it searches each of the serializer's
+                // small writes for line breaks, which compact JSON never has.
+                let json = serde_json::to_string(&openai).expect("serializable chat chunk");
+                return Some(Event::default().data(json));
             }
         };
         self.converted
@@ -445,3 +456,59 @@ pub(crate) fn stream_error_body(code: u16, payload: String, native: Option<&Valu
 pub(crate) use request::{
     has_execution, needs_policy_input, policy_input, redact, translate, with_model_effort,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chat event is what axum's `Event::json_data` makes of the chunk,
+    /// byte for byte.
+    #[tokio::test]
+    async fn a_chat_event_has_the_bytes_of_json_data() {
+        let mut chunks: Vec<ChatChunk> = [
+            "hello",
+            "",
+            "line\nline\r\n\ttab \"quoted\" back\\slash \u{0}\u{1f}",
+            "你好 🦀 \u{2028}\u{feff}",
+        ]
+        .into_iter()
+        .map(|text| {
+            serde_json::from_value(json!({
+                "id": "chatcmpl-1", "model": "up", "delta": {"content": text},
+            }))
+            .unwrap()
+        })
+        .collect();
+        chunks.push(
+            serde_json::from_value(json!({
+                "id": "chatcmpl-1", "model": "up", "choice_index": 1,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{"index": 0, "function": {"arguments": "{\"a\":\n1.5}"}}],
+                    "refusal": "no\nway",
+                },
+                "finish_reason": "stop",
+                "logprobs": {"content": [{"token": "\n", "logprob": -1e-7}]},
+            }))
+            .unwrap(),
+        );
+        // A part that is kept as the text it came in, spread over lines.
+        let spread = "{\"id\": \"chatcmpl-1\", \"model\": \"up\", \"delta\": {\"content\": \"x\"},
+            \"logprobs\": {\r\n \"content\": [ {\"token\": \"a \\n\"} ] } }";
+        chunks.push(serde_json::from_str(spread).unwrap());
+        async fn bytes(event: Event) -> bytes::Bytes {
+            let events = futures::stream::iter([Ok::<_, std::convert::Infallible>(event)]);
+            let body = axum::response::Sse::new(events).into_response().into_body();
+            axum::body::to_bytes(body, usize::MAX).await.unwrap()
+        }
+        for chunk in chunks {
+            let want = crate::render::render_chunk(7, chunk.clone(), "alias");
+            let want = bytes(Event::default().json_data(want).unwrap()).await;
+            let got = Encoder::default()
+                .chunk(Wire::OpenAi, 7, chunk, "alias")
+                .unwrap();
+            assert_eq!(bytes(got).await, want);
+            assert!(want.starts_with(b"data: {") && want.ends_with(b"}\n\n"));
+        }
+    }
+}

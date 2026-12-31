@@ -24,6 +24,7 @@ use aisix_gateway::{ChatMessage, ChatResponse, FinishReason, UsageStats};
 /// placeholders and never reach the client.
 pub(crate) fn synth_chat_response(model: &str, text: String) -> ChatResponse {
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
@@ -33,6 +34,27 @@ pub(crate) fn synth_chat_response(model: &str, text: String) -> ChatResponse {
         usage: UsageStats::default(),
         service_tier: None,
     }
+}
+
+/// The messages of a [`ChatResponse`] whose choices say `texts`, one each: the
+/// first, and those of the further choices. The kinds that read a response as
+/// one text join them again; `semantic` judges each.
+pub(crate) fn choice_messages(
+    texts: Vec<String>,
+) -> (ChatMessage, Vec<aisix_gateway::chat::ChatChoice>) {
+    let mut texts = texts.into_iter();
+    let first = ChatMessage::assistant(texts.next().unwrap_or_default());
+    let more = (1..)
+        .zip(texts)
+        .map(|(index, text)| aisix_gateway::chat::ChatChoice {
+            provider_fields: Default::default(),
+            index,
+            message: ChatMessage::assistant(text),
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+        })
+        .collect();
+    (first, more)
 }
 
 /// End-of-stream output observation for a live-forward path. Reachable

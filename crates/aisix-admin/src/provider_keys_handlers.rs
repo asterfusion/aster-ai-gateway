@@ -124,7 +124,7 @@ pub async fn update_provider_key(
     check_if_match(&headers, &current.value)?;
     let mut value = parse_body(&body)?;
     if let Some(obj) = value.as_object_mut() {
-        obj.remove("id");
+        obj.shift_remove("id");
         if obj.get("api_key").and_then(Value::as_str) == Some(MASKED_SECRET) {
             let original = state
                 .write_backend
