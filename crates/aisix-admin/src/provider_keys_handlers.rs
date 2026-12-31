@@ -1,6 +1,6 @@
 //! Handlers for `/admin/v1/provider_keys`: list, get, create, replace,
 //! and delete. GET responses mask `api_key` unless the on-disk value is
-//! a `${VAR}` reference.
+//! a `${VAR}` or `$secret://<store>/<name>[#<key>]` reference.
 
 use aisix_core::models::validate_provider_key;
 use aisix_core::resource::ResourceEntry;
@@ -124,7 +124,7 @@ pub async fn update_provider_key(
     check_if_match(&headers, &current.value)?;
     let mut value = parse_body(&body)?;
     if let Some(obj) = value.as_object_mut() {
-        obj.remove("id");
+        obj.shift_remove("id");
         if obj.get("api_key").and_then(Value::as_str) == Some(MASKED_SECRET) {
             let original = state
                 .write_backend

@@ -333,12 +333,12 @@ impl<T> futures::Stream for InSpan<T> {
     type Item = T;
 
     fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let span = self.span.clone();
+        let Self { inner, span } = self.get_mut();
         let _entered = span.enter();
-        self.inner.as_mut().poll_next(cx)
+        inner.as_mut().poll_next(cx)
     }
 }
 
@@ -405,7 +405,6 @@ mod tests {
                 request_id: RequestIdConfig {
                     accept_headers: accept_headers.iter().map(|s| (*s).to_owned()).collect(),
                 },
-                thread_per_core: None,
                 workers: None,
                 url_rewrites: Vec::new(),
                 expose_debug_headers: false,

@@ -106,7 +106,7 @@ pub async fn update_model(
     check_if_match(&headers, &current.value)?;
     let mut value = parse_body(&body)?;
     if let Some(obj) = value.as_object_mut() {
-        obj.remove("id");
+        obj.shift_remove("id");
     }
     validate_model(&value).map_err(|e| AdminError::Schema(e.to_string()))?;
     check_model_refs(&state, &value)?;

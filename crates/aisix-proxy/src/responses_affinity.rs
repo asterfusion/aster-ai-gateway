@@ -44,7 +44,11 @@
 //!
 //! Who can read one origin's context is its [`Boundary`].
 
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
 use base64::Engine as _;
+use memchr::memmem::Finder;
 use serde_json::Value;
 
 use crate::json_splice::PathSeg;
@@ -229,7 +233,7 @@ fn unwrap_nested(
                             if matches!(path.last(), Some(PathSeg::Index(_))) {
                                 return true;
                             }
-                            map.remove(ENCRYPTED_CONTENT);
+                            map.shift_remove(ENCRYPTED_CONTENT);
                         }
                     }
                 }
@@ -304,7 +308,7 @@ fn remove_part_at(item: &mut Value, path: &[PathSeg]) {
     }
     match (target, cur) {
         (Ok(field), Value::Object(m)) => {
-            m.remove(field);
+            m.shift_remove(field);
         }
         (Err(i), Value::Array(a)) if i < a.len() => {
             a.remove(i);
@@ -338,19 +342,22 @@ fn remove_parts(item: &mut Value, paths: &[&[PathSeg]]) {
         }
         a.len().cmp(&b.len())
     }
-    let mut paths: Vec<&[PathSeg]> = paths
-        .iter()
-        .copied()
-        .filter(|path| {
-            let inner = part(path);
-            !paths.iter().any(|other| {
-                let outer = part(other);
-                outer.len() < inner.len() && inner.starts_with(outer)
-            })
-        })
-        .collect();
-    paths.sort_by(|a, b| cmp(b, a));
-    for path in paths {
+    let mut sorted = paths.to_vec();
+    sorted.sort_by(|a, b| cmp(part(a), part(b)).then_with(|| cmp(a, b)));
+    // A part sorts right before everything inside it, so the last part kept
+    // is the only one that can enclose the next.
+    let mut kept: Vec<&[PathSeg]> = Vec::with_capacity(sorted.len());
+    for path in sorted {
+        let inner = part(path);
+        let enclosed = kept.last().is_some_and(|last| {
+            let outer = part(last);
+            outer.len() < inner.len() && inner.starts_with(outer)
+        });
+        if !enclosed {
+            kept.push(path);
+        }
+    }
+    for path in kept.into_iter().rev() {
         remove_part_at(item, path);
     }
 }
@@ -488,7 +495,7 @@ impl ContextAffinity {
         target_id: &str,
         target_provider_key_id: Option<&str>,
     ) -> Option<Value> {
-        let unreadable: Vec<usize> = self
+        let unreadable: HashSet<usize> = self
             .encrypted
             .iter()
             .filter(|(_, origin)| {
@@ -496,27 +503,20 @@ impl ContextAffinity {
             })
             .map(|(idx, _)| *idx)
             .collect();
-        let unreadable_nested: Vec<(usize, &[PathSeg])> = self
-            .nested
-            .iter()
-            .filter(|(_, _, origin)| {
-                !Boundary::of(snapshot, origin).contains(target_id, target_provider_key_id)
-            })
-            .map(|(idx, path, _)| (*idx, path.as_slice()))
-            .collect();
+        let mut unreadable_nested: HashMap<usize, Vec<&[PathSeg]>> = HashMap::new();
+        for (idx, path, origin) in &self.nested {
+            if !Boundary::of(snapshot, origin).contains(target_id, target_provider_key_id) {
+                unreadable_nested.entry(*idx).or_default().push(path);
+            }
+        }
         if unreadable.is_empty() && unreadable_nested.is_empty() {
             return None;
         }
         let mut body = body.clone();
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
             for (idx, item) in input.iter_mut().enumerate() {
-                let paths: Vec<&[PathSeg]> = unreadable_nested
-                    .iter()
-                    .filter(|(i, _)| *i == idx)
-                    .map(|(_, path)| *path)
-                    .collect();
-                if !paths.is_empty() {
-                    remove_parts(item, &paths);
+                if let Some(paths) = unreadable_nested.get(&idx) {
+                    remove_parts(item, paths);
                 }
             }
             let items = std::mem::take(input);
@@ -735,8 +735,8 @@ pub(crate) fn passthrough_body(
 /// `None` when nothing readable is left to send.
 fn strip_ciphertext(mut item: Value) -> Option<Value> {
     let obj = item.as_object_mut()?;
-    obj.remove("encrypted_content");
-    obj.remove("id");
+    obj.shift_remove("encrypted_content");
+    obj.shift_remove("id");
     let readable = ["summary", "content"].iter().any(|key| {
         obj.get(*key)
             .and_then(Value::as_array)
@@ -906,7 +906,14 @@ impl ResponseMark {
 
     /// Tag one SSE frame; `None` forwards it unchanged.
     pub(crate) fn apply_to_sse_frame(&self, frame: &[u8]) -> Option<Vec<u8>> {
-        if self.is_noop() {
+        // As in `restamp_sse_frame`: every value the tags go on is inside one
+        // of these two.
+        static KEYS: LazyLock<[Finder<'static>; 2]> =
+            LazyLock::new(|| ["\"response\"", "\"item\""].map(Finder::new));
+        if self.is_noop()
+            || !tracing::enabled!(tracing::Level::DEBUG)
+                && !crate::model_echo::may_have_key(frame, &KEYS.each_ref())
+        {
             return None;
         }
         crate::model_echo::splice_sse_frame(frame, |payload| self.apply_to_event_json(payload))
@@ -924,6 +931,7 @@ impl ResponseMark {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::logs_at;
     use serde_json::json;
 
     #[test]
@@ -1027,7 +1035,7 @@ mod tests {
         let table = aisix_core::snapshot::ResourceTable::default();
         table.insert(aisix_core::ResourceEntry::new(id.to_string(), model, 1));
         aisix_core::AisixSnapshot {
-            models: table,
+            models: table.into(),
             ..Default::default()
         }
     }
@@ -1188,6 +1196,47 @@ mod tests {
         }
     }
 
+    /// Parts inside a removed part, parts beside one, fields whose keys start
+    /// alike, and two fields of one part.
+    #[test]
+    fn removed_parts_take_what_they_enclose_and_nothing_beside_them() {
+        let path = |segs: &str| -> Vec<PathSeg> {
+            segs.split('.')
+                .map(|s| match s.parse() {
+                    Ok(i) => PathSeg::Index(i),
+                    Err(_) => PathSeg::Key(s.to_string()),
+                })
+                .collect()
+        };
+        let mut item = json!({"content": [
+            {"x": 0, "in": [{"y": 0}, {"y": 1}]},
+            {"x": 1, "in": [{"y": 0, "z": {"e": 1}}, {"y": 1}, {"y": 2}]},
+            {"x": 2},
+            {"x": 3},
+        ], "e": 1, "extra": {"e": 1, "k": 1}});
+        let paths = [
+            "content.3.e",
+            "content.1.in.1.e",
+            "content.0.in.1.z.e",
+            "extra.e",
+            "content.0.in.0.e",
+            "content.0.e",
+            "e",
+            "content.1.in.0.z.e",
+            "content.3.e",
+        ]
+        .map(path);
+        let paths: Vec<&[PathSeg]> = paths.iter().map(Vec::as_slice).collect();
+        remove_parts(&mut item, &paths[..8]);
+        assert_eq!(
+            item,
+            json!({"content": [
+                {"x": 1, "in": [{"y": 0, "z": {}}, {"y": 2}]},
+                {"x": 2},
+            ], "extra": {"k": 1}})
+        );
+    }
+
     #[test]
     fn a_nested_part_nobody_can_read_goes_whole() {
         let tagged = mark_encrypted_content("m-1", Some("pk-1"), "CT");
@@ -1240,6 +1289,10 @@ mod tests {
 
     #[test]
     fn sse_frame_tags_snapshot_and_item_events() {
+        // At debug level the search for the keys does not decide.
+        let tag = |mark: &ResponseMark, frame: &[u8]| {
+            logs_at(tracing::Level::INFO, || mark.apply_to_sse_frame(frame)).0
+        };
         let mark = ResponseMark {
             target_id: Some("m-1".into()),
             target_provider_key_id: Some("pk-1".into()),
@@ -1248,7 +1301,7 @@ mod tests {
             seal: None,
         };
         let frame = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"previous_response_id\":\"resp_prev\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"CT\"}]}}\n\n";
-        let out = mark.apply_to_sse_frame(frame).unwrap();
+        let out = tag(&mark, frame).unwrap();
         let payload: Value = serde_json::from_slice(
             crate::redact::frame_payload(&out)
                 .unwrap()
@@ -1266,13 +1319,28 @@ mod tests {
             mark_encrypted_content("m-1", Some("pk-1"), "CT")
         );
         let item = b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"CT\"}}\n\n";
-        let out = mark.apply_to_sse_frame(item).unwrap();
+        let out = tag(&mark, item).unwrap();
         assert!(String::from_utf8(out).unwrap().contains("aisix_enc_v1:"));
+        for escaped in [
+            &b"data: {\"\\u0069tem\":{\"encrypted_content\":\"CT\"}}\n\n"[..],
+            b"data: {\"respons\\u0065\":{\"id\":\"resp_up\"}}\n\n",
+        ] {
+            assert!(tag(&mark, escaped).is_some());
+        }
         let delta = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
-        assert!(mark.apply_to_sse_frame(delta).is_none());
+        assert!(tag(&mark, delta).is_none());
+        for (level, lines) in [(tracing::Level::DEBUG, 1), (tracing::Level::INFO, 0)] {
+            let (out, logs) = logs_at(level, || mark.apply_to_sse_frame(b"data: {\"a\":\n\n"));
+            assert!(out.is_none());
+            assert_eq!(
+                logs.matches("responses context tag skipped").count(),
+                lines,
+                "{logs}"
+            );
+        }
         let direct = ContextAffinity::default().response_mark("m-1", Some("pk-1"), false);
-        assert!(direct.apply_to_sse_frame(delta).is_none());
-        let out = String::from_utf8(direct.apply_to_sse_frame(frame).unwrap()).unwrap();
+        assert!(tag(&direct, delta).is_none());
+        let out = String::from_utf8(tag(&direct, frame).unwrap()).unwrap();
         assert!(out.contains("\"id\":\"resp_up\""));
         assert!(!out.contains("\"encrypted_content\":\"CT\""));
     }

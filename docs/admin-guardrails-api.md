@@ -51,9 +51,9 @@ Deleting a guardrail while any attachment (enabled, disabled, or exclusion) stil
 ## Secret Redaction & Round-Trip `PUT`
 
 - Every guardrail `GET`, `POST`, and `PUT` response redacts credential fields (`api_key`, `access_key_secret`, Bedrock `secret_access_key` / `session_token` / `api_key` / `external_id`, and `custom.secrets.*`) to `***`.
-- When the on-disk value is a single `${VAR}` reference, the response returns `${VAR}` verbatim. Mixed strings (e.g. `prefix-${VAR}`) are redacted to `***`.
+- When the on-disk value is a single `${VAR}` reference, the response returns `${VAR}` verbatim. A single `$secret://<store>/<name>[#<key>]` secret store reference is also returned verbatim. Mixed strings (e.g. `prefix-${VAR}` or `Bearer $secret://file/key`) are redacted to `***`.
 - `POST` rejects `***` as a secret value (`400 Bad Request`).
-- `PUT` with `***` preserves the existing on-disk secret (including `${VAR}`) when `kind` (and Bedrock `aws_credentials.kind`) is unchanged. Changing `kind` never inherits old secrets.
+- `PUT` with `***` preserves the existing on-disk secret (including `${VAR}` and `$secret://` references) when `kind` (and Bedrock `aws_credentials.kind`) is unchanged. Changing `kind` never inherits old secrets.
 - `GET` responses can be submitted back to `PUT` directly: `PUT` strips `id`, normalizes nullable optional `endpoint: null` and empty `semantic.embedding_model` when `embedding_model_id` is set, and preserves omitted `created_at`.
 - Note on `$` escaping: `resources.yaml` interpolates `${VAR}` on load and unescapes `$$` to `$`. To store a literal `${...}` inside a regex or custom script, write `$${...}`.
 

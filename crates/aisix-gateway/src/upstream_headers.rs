@@ -22,9 +22,9 @@
 //! operator named that header on this specific upstream and the slot they
 //! most often name is the credential one: handing an internal service the
 //! caller's own `Authorization` in place of the gateway's is the whole
-//! reason the field exists. `insert` rather than `append`, so exactly one
-//! credential reaches the wire and the upstream never picks between two
-//! (the #411 shape). Between the two operator features, `default_headers`
+//! reason the field exists. The gateway's credential goes even when the
+//! caller's rides in another slot, so exactly one of the two reaches the wire
+//! and the upstream never picks between them. Between the two operator features, `default_headers`
 //! resolves first, so an operator's static header beats a client header of
 //! the same name — everywhere but a credential slot, where the forward is
 //! the whole reason the field exists and takes the slot from the static
@@ -39,9 +39,11 @@
 //!
 //! Before #1167 the standard endpoints rebuilt the outbound header set from
 //! scratch and dropped every client header — the default this module
-//! preserves. `/passthrough/*` is the opposite policy (forward everything
-//! except what the route strips) and does not use this pipeline; there
-//! `forward_client_headers` overrides the strip instead.
+//! preserves. A passthrough route is the opposite policy (forward everything
+//! except what the route strips) and does not use this pipeline: there
+//! `forward_client_headers` overrides the strip, and the `default_headers` of
+//! the key an `inject` route sends replace the caller's headers of the same
+//! names.
 
 use std::collections::HashSet;
 
@@ -224,14 +226,23 @@ pub fn resolve_default_headers(ctx: &UpstreamHeaderContext<'_>) -> Vec<(HeaderNa
         let Ok(parsed_name) = name.parse::<HeaderName>() else {
             continue;
         };
-        if aisix_core::header_forward_blocked(parsed_name.as_str())
+        // The body decides these two; one set here would go out beside its own.
+        let of_the_body = parsed_name == http::header::CONTENT_TYPE
+            || parsed_name == http::header::CONTENT_LENGTH;
+        if of_the_body
+            || aisix_core::header_forward_blocked(parsed_name.as_str())
             || !seen.insert(parsed_name.as_str().to_string())
         {
             continue;
         }
         // An unresolvable template drops just this header — see
         // `aisix_core::header_template`.
-        let Some(rendered) = aisix_core::render_header_template(value, &ctx.vars) else {
+        let rendered = if r.literal_headers.contains(name) {
+            Some(value.clone())
+        } else {
+            aisix_core::render_header_template(value, &ctx.vars)
+        };
+        let Some(rendered) = rendered else {
             continue;
         };
         let Ok(parsed_value) = HeaderValue::from_str(&rendered) else {
@@ -248,11 +259,11 @@ pub fn resolve_default_headers(ctx: &UpstreamHeaderContext<'_>) -> Vec<(HeaderNa
 ///
 /// Two things read it, and they must agree: the merge below, which
 /// DELIVERS the headers into the outbound map, and every dispatch site
-/// that injects a gateway credential, which asks [`Self::claims`] first
-/// and stands aside for the slot the operator named. Resolving once and
+/// that accounts for the gateway credential, which asks
+/// [`Self::brings_credential`] whether it is sent at all. Resolving once and
 /// asking both questions of the same value is what keeps them from
-/// disagreeing — a value that will not become a header claims no slot, and
-/// the upstream then keeps the credential it would otherwise have had.
+/// disagreeing — a value that will not become a header brings no credential,
+/// and the upstream then keeps the one it would otherwise have had.
 #[derive(Debug, Clone, Default)]
 pub struct ForwardedClientHeaders {
     entries: Vec<(HeaderName, HeaderValue)>,
@@ -290,6 +301,17 @@ impl ForwardedClientHeaders {
                 entries.push((name.clone(), value));
             }
         }
+        // A name `default_headers` sets is the operator's even when its value
+        // does not resolve for this caller, except in a credential slot.
+        if let Some(r) = ctx.overrides {
+            entries.retain(|(name, _)| {
+                aisix_core::displaces_a_gateway_header(name.as_str())
+                    || !r
+                        .default_headers
+                        .keys()
+                        .any(|set| set.eq_ignore_ascii_case(name.as_str()))
+            });
+        }
         Self { entries }
     }
 
@@ -300,9 +322,16 @@ impl ForwardedClientHeaders {
         self.entries.iter().any(|(n, _)| n.as_str() == name)
     }
 
-    /// Record whether the forward took the adapter's credential slot.
-    pub fn note_auth_source(&self, slot: &str) {
-        crate::response_tap::note_upstream_credential(self.claims(slot));
+    /// Whether the upstream authenticates the caller's own credential, in
+    /// which case the gateway's is not sent
+    /// ([`aisix_core::brings_api_credential`]).
+    pub fn brings_credential(&self) -> bool {
+        aisix_core::brings_api_credential(&self.entries)
+    }
+
+    /// Record whose credential the upstream authenticates.
+    pub fn note_auth_source(&self) {
+        crate::response_tap::note_upstream_credential(self.brings_credential());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -345,7 +374,13 @@ impl ForwardedClientHeaders {
     /// Every surface delivers through here, including the ones that
     /// resolve once and reuse across several round-trips (jobs, videos) —
     /// the precedence is a property of this type, not of each call site.
-    pub fn apply(&self, headers: &mut HeaderMap) {
+    ///
+    /// `auth_slot` is where the caller of this put the gateway's credential,
+    /// which is taken out when the forward brings one of the caller's.
+    pub fn apply(&self, headers: &mut HeaderMap, auth_slot: &str) {
+        if self.brings_credential() {
+            headers.remove(auth_slot);
+        }
         for (name, value) in &self.entries {
             if headers.contains_key(name) && !aisix_core::displaces_a_gateway_header(name.as_str())
             {
@@ -362,11 +397,13 @@ impl ForwardedClientHeaders {
 /// Callers MUST insert their bridge-owned headers (auth, `content-type`,
 /// `x-aisix-request-id`) before calling this. That ordering is what makes
 /// a `default_headers` entry unable to displace them — and what lets a
-/// forwarded client header displace the credential deliberately.
+/// forwarded client header displace the credential, which is in `auth_slot`,
+/// deliberately.
 pub fn apply_request_headers(
     headers: &mut HeaderMap,
     ctx: &UpstreamHeaderContext<'_>,
-) -> ForwardedClientHeaders {
+    auth_slot: &str,
+) {
     for (name, value) in resolve_default_headers(ctx) {
         if headers.contains_key(&name) {
             continue;
@@ -379,9 +416,9 @@ pub fn apply_request_headers(
     // that hold: it declines a name already present unless the slot is a
     // credential one.
     let forwarded = ForwardedClientHeaders::resolve(ctx);
-    forwarded.apply(headers);
+    forwarded.apply(headers, auth_slot);
     crate::response_tap::note_sse_credential_headers(headers.iter());
-    forwarded
+    forwarded.note_auth_source();
 }
 
 #[cfg(test)]
@@ -419,12 +456,12 @@ mod tests {
         ]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::default().with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(headers.is_empty(), "no prefix, nothing forwarded");
 
         let prefixes = ["typesafe-danger-zone-"];
         let ctx = ctx.with_forwarded_prefixes(&prefixes);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["typesafe-danger-zone-images"], "true");
         assert!(!headers.contains_key("typesafe-other"));
 
@@ -435,7 +472,7 @@ mod tests {
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r))
             .with_client_headers(&inbound)
             .with_forwarded_prefixes(&prefixes);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["typesafe-danger-zone-images"], "false");
     }
 
@@ -445,7 +482,7 @@ mod tests {
         let inbound = client(&[("x-user-jwt", "eyJraw")]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-user-jwt"], "eyJraw");
     }
 
@@ -463,7 +500,7 @@ mod tests {
             HeaderValue::from_static("Bearer gateway-held-key"),
         );
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["authorization"], "Bearer callers-own");
         assert_eq!(headers.get_all("authorization").iter().count(), 1);
     }
@@ -482,7 +519,7 @@ mod tests {
             HeaderValue::from_static("Bearer gateway-held-key"),
         );
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["authorization"], "Bearer gateway-held-key");
     }
 
@@ -495,7 +532,7 @@ mod tests {
         let inbound = client(&[("x-overlap", "from-client")]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-overlap"], "from-operator");
     }
 
@@ -512,7 +549,7 @@ mod tests {
             HeaderValue::from_static("Bearer gateway-held-key"),
         );
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["authorization"], "Bearer callers-own");
     }
 
@@ -526,7 +563,7 @@ mod tests {
         let inbound = client(&[("x-api-key", "callers-own")]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-api-key"], "callers-own");
         assert_eq!(headers.get_all("x-api-key").iter().count(), 1);
     }
@@ -556,7 +593,7 @@ mod tests {
 
         // And the merge form agrees, name for name.
         let mut headers = HeaderMap::new();
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-api-key"], "callers-own");
         assert_eq!(headers["x-team"], "operator");
     }
@@ -589,7 +626,7 @@ mod tests {
         let r = overrides(&[], &["*"]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r));
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(headers.is_empty(), "got: {headers:?}");
         assert!(ForwardedClientHeaders::resolve(&ctx).is_empty());
     }
@@ -600,7 +637,7 @@ mod tests {
         let inbound = client(&[("authorization", "Bearer callers-own")]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(headers.is_empty(), "got: {headers:?}");
     }
 
@@ -624,7 +661,7 @@ mod tests {
         let inbound = client(&[("authorization", "Bearer callers-own")]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(headers["authorization"].is_sensitive());
     }
 
@@ -643,9 +680,38 @@ mod tests {
         };
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_vars(vars);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-corp-trace"], "static");
         assert_eq!(headers["x-tenant-id"], "team-7");
+    }
+
+    #[test]
+    fn a_header_value_from_a_secret_store_is_not_a_template() {
+        let mut r = overrides(&[("x-auth", "p${request.id}w${")], &[]);
+        r.literal_headers.insert("x-auth".into());
+        let mut headers = HeaderMap::new();
+        let ctx = UpstreamHeaderContext::from_overrides(Some(&r));
+        apply_request_headers(&mut headers, &ctx, "authorization");
+        assert_eq!(headers["x-auth"], "p${request.id}w${");
+    }
+
+    /// The gateway writes the body, so a static value would name a type or a
+    /// length the body does not have: a multipart upload without its boundary.
+    #[test]
+    fn default_headers_cannot_describe_the_body() {
+        let r = overrides(
+            &[
+                ("Content-Type", "application/json"),
+                ("content-length", "3"),
+                ("x-corp-trace", "static"),
+            ],
+            &[],
+        );
+        let mut headers = HeaderMap::new();
+        let ctx = UpstreamHeaderContext::from_overrides(Some(&r));
+        apply_request_headers(&mut headers, &ctx, "authorization");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers["x-corp-trace"], "static");
     }
 
     #[test]
@@ -664,7 +730,7 @@ mod tests {
         };
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_vars(vars);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(
             !headers.contains_key("x-tenant-id"),
             "a key with no team must not send a blank tenant header"
@@ -680,7 +746,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-corp-trace", HeaderValue::from_static("gateway"));
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r));
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-corp-trace"], "gateway");
     }
 
@@ -690,7 +756,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         let inbound = client(&[("x-tenant-id", "client-claimed")]);
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-tenant-id"], "operator");
     }
 
@@ -723,7 +789,7 @@ mod tests {
             HeaderValue::from_static("enable"),
         );
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["authorization"], "Bearer caller");
         assert_eq!(headers["x-dashscope-async"], "enable");
         // A slot nobody had claimed is still filled.
@@ -741,7 +807,7 @@ mod tests {
             ("x-goog-api-key", "not-allowlisted"),
         ]);
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["authorization"], "Bearer caller");
         assert_eq!(headers["x-api-key"], "caller");
         assert_eq!(headers["cookie"], "session=1");
@@ -753,7 +819,7 @@ mod tests {
         let r = overrides(&[], &["x-*"]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(!headers.contains_key("x-api-key"), "got: {headers:?}");
         assert!(!headers.contains_key("x-goog-api-key"), "got: {headers:?}");
     }
@@ -776,7 +842,7 @@ mod tests {
         let r = overrides(&[], &["x-*"]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-trace-id"], "operator-own-header");
         for name in ["x-amz-security-token", "x-amz-date", "x-amz-content-sha256"] {
             assert!(!headers.contains_key(name), "{name} leaked: {headers:?}");
@@ -789,7 +855,7 @@ mod tests {
         let r = overrides(&[], &["x-amz-security-token"]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(
             headers["x-amz-security-token"], "FQoGZXIvYXdzE-caller-session",
             "an exactly-named credential slot must still forward",
@@ -809,7 +875,7 @@ mod tests {
             ("x-keep", "yes"),
         ]);
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers.len(), 1, "leaked: {headers:?}");
         assert_eq!(headers["x-keep"], "yes");
     }
@@ -834,7 +900,7 @@ mod tests {
             let r = overrides(&[], &patterns);
             let mut headers = HeaderMap::new();
             let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-            apply_request_headers(&mut headers, &ctx);
+            apply_request_headers(&mut headers, &ctx, "authorization");
             assert!(
                 headers.is_empty(),
                 "trace context leaked under {glob:?}: {headers:?}"
@@ -844,7 +910,7 @@ mod tests {
         let r = overrides(&[], &["traceparent", "tracestate"]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(
             headers["traceparent"],
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
@@ -863,7 +929,7 @@ mod tests {
             ("x-tenant-id", "not-allowlisted"),
         ]);
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["anthropic-beta"], "tools-2024-05-16");
         assert_eq!(headers["x-trace-id"], "t-1");
         assert_eq!(headers["x-trace-parent"], "p-1");
@@ -883,6 +949,7 @@ mod tests {
         apply_request_headers(
             &mut headers,
             &UpstreamHeaderContext::from_overrides(Some(&r)),
+            "authorization",
         );
         assert_eq!(headers["anthropic-version"], "2023-06-01");
         assert_eq!(headers["x-foo"], "caller-value");
@@ -895,6 +962,7 @@ mod tests {
         apply_request_headers(
             &mut headers,
             &UpstreamHeaderContext::from_overrides(Some(&r)),
+            "authorization",
         );
         assert_eq!(headers.len(), 1);
         assert_eq!(headers["x-foo"], "ok");
@@ -906,7 +974,7 @@ mod tests {
         let inbound = client(&[("x-trace-id", "t-1")]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::from_overrides(Some(&r)).with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(headers.is_empty());
     }
 
@@ -915,7 +983,7 @@ mod tests {
         let inbound = client(&[("x-trace-id", "t-1")]);
         let mut headers = HeaderMap::new();
         let ctx = UpstreamHeaderContext::default().with_client_headers(&inbound);
-        apply_request_headers(&mut headers, &ctx);
+        apply_request_headers(&mut headers, &ctx, "authorization");
         assert!(headers.is_empty());
     }
 }

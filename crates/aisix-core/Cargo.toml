@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 arc-swap.workspace = true
 dashmap.workspace = true
+foldhash.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 config.workspace = true
@@ -42,6 +43,7 @@ ipnet.workspace = true
 # heartbeat / telemetry / budget call sites cannot be handed a value
 # reqwest fails to parse (AISIX-Cloud#1643).
 url.workspace = true
+percent-encoding.workspace = true
 # Header-name parsing/validation for proxy.request_id.accept_headers
 # (AISIX-Cloud#1288) — same role ipnet plays for real_ip.
 http.workspace = true

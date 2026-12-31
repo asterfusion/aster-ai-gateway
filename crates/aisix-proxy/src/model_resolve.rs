@@ -15,10 +15,11 @@
 //! wildcard Model's id. The client still sees the name it requested, because
 //! every handler echoes `req.model` rather than the resolved `display_name`.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use aisix_core::wildcard::wildcard_capture;
-use aisix_core::{AisixSnapshot, Model, ResourceEntry};
+use aisix_core::{AisixSnapshot, Model, ResourceEntry, ResourceTable};
 
 /// Resolve `requested` against the snapshot's Model table, honoring `provider/*`
 /// wildcard Models when no exact match exists. Returns `None` if nothing matches.
@@ -26,27 +27,60 @@ pub(crate) fn resolve_model(
     snapshot: &AisixSnapshot,
     requested: &str,
 ) -> Option<Arc<ResourceEntry<Model>>> {
-    // Every client-facing handler resolves the caller's `model` here, which
-    // makes this the one place that knows what a request ASKED for — the
-    // terminal emitters that run after the handler is gone read it back off
-    // the request's attribution cell (see `attribution`).
+    let entry = find_model(snapshot, requested)?;
+    note_addressed_model(requested, &entry);
+    Some(entry)
+}
+
+/// Record the model a request addressed. Every client-facing handler
+/// resolves the caller's `model` through [`resolve_model`] (or, for an
+/// object it created earlier, [`find_recorded_model`]), which makes this the
+/// one place that knows what a request ASKED for — the terminal emitters that
+/// run after the handler is gone read it back off the request's attribution
+/// cell (see `attribution`).
+pub(crate) fn note_addressed_model(requested: &str, entry: &ResourceEntry<Model>) {
+    crate::attribution::note_requested_model(requested, &entry.id);
+    note_dispatchable_entry(entry);
+}
+
+fn find_model(snapshot: &AisixSnapshot, requested: &str) -> Option<Arc<ResourceEntry<Model>>> {
     if let Some(exact) = snapshot.models.get_by_name(requested) {
-        crate::attribution::note_requested_model(requested, &exact.id);
-        note_dispatchable_entry(&exact);
         return Some(exact);
     }
-    let (entry, upstream) = best_wildcard_row(snapshot, requested)?;
-    crate::attribution::note_requested_model(requested, &entry.id);
-    // A wildcard row is a direct model, and attribution stays on the ROW
-    // (see the module docs), so the synthetic clone below inherits its id.
-    note_dispatchable_entry(&entry);
-    let mut model = entry.value.clone();
+    let (row, upstream) = best_wildcard_row(snapshot, requested)?;
+    Some(as_upstream_model(&row, upstream))
+}
+
+/// A wildcard `row` serving one alias as `upstream`. Attribution stays on the
+/// ROW (see the module docs), so the synthetic clone keeps its id.
+fn as_upstream_model(row: &ResourceEntry<Model>, upstream: String) -> Arc<ResourceEntry<Model>> {
+    let mut model = row.value.clone();
     model.model_name = Some(upstream);
-    Some(Arc::new(ResourceEntry::new(
-        entry.id.clone(),
-        model,
-        entry.revision,
-    )))
+    Arc::new(ResourceEntry::new(row.id.clone(), model, row.revision))
+}
+
+/// The Model an object was created through, recorded with it as the name the
+/// caller addressed and, since ids carry it, the Model's `id`; and the name
+/// that Model answers to now, which is the recorded one unless it was renamed
+/// since. Without an id, or once that Model is gone, the name decides. Notes
+/// nothing: the object may not be what the request addressed.
+pub(crate) fn find_recorded_model(
+    snapshot: &AisixSnapshot,
+    id: Option<&str>,
+    name: &str,
+) -> Option<(Arc<ResourceEntry<Model>>, String)> {
+    let Some(row) = id.and_then(|id| snapshot.models.get_by_id(id)) else {
+        return find_model(snapshot, name).map(|entry| (entry, name.to_owned()));
+    };
+    if !row_serves_name(&row.value, name) {
+        let renamed = row.value.display_name.clone();
+        return Some((row, renamed));
+    }
+    let entry = match wildcard_upstream_model(&row.value, name) {
+        Some(upstream) if row.value.display_name != name => as_upstream_model(&row, upstream),
+        _ => row,
+    };
+    Some((entry, name.to_owned()))
 }
 
 /// The `model_id` an event that selected no target reports for `entry`:
@@ -74,6 +108,42 @@ fn note_dispatchable_entry(entry: &ResourceEntry<Model>) {
     }
 }
 
+/// The rows [`best_wildcard_row`] chooses from, of one state of the Model
+/// table. A wildcard name is resolved several times for each request, and
+/// all the other rows of the table have no part in it.
+struct WildcardRows {
+    generation: u64,
+    rows: Vec<Arc<ResourceEntry<Model>>>,
+}
+
+impl WildcardRows {
+    fn of(table: &ResourceTable<Model>) -> Self {
+        let generation = table.generation();
+        let rows = table.matching_entries(|entry| {
+            let model = &entry.value;
+            // Only direct Models can serve a wildcard alias — routers /
+            // ensembles / semantic routers have no upstream `model_name` to
+            // dispatch.
+            model.display_name.contains('*')
+                && !model.is_routing()
+                && !model.is_ensemble()
+                && !model.is_semantic()
+        });
+        Self { generation, rows }
+    }
+}
+
+thread_local! {
+    /// Of the table this worker last resolved a wildcard name against.
+    static WILDCARD_ROWS: RefCell<WildcardRows> = const {
+        RefCell::new(WildcardRows {
+            // Of a table nothing was ever inserted into.
+            generation: 0,
+            rows: Vec::new(),
+        })
+    };
+}
+
 /// Wildcard fallback: the most specific direct Model whose `*`-glob
 /// display name matches the request, plus the substituted upstream model
 /// id. Only meaningful when the exact lookup missed.
@@ -81,28 +151,31 @@ fn best_wildcard_row(
     snapshot: &AisixSnapshot,
     requested: &str,
 ) -> Option<(Arc<ResourceEntry<Model>>, String)> {
-    let mut best: Option<(usize, Arc<ResourceEntry<Model>>, String)> = None;
-    for entry in snapshot.models.entries() {
-        let model = &entry.value;
-        if !model.display_name.contains('*') {
-            continue;
+    WILDCARD_ROWS.with_borrow_mut(|cached| {
+        if cached.generation != snapshot.models.generation() {
+            *cached = WildcardRows::of(&snapshot.models);
         }
-        // Only direct Models can serve a wildcard alias — routers / ensembles /
-        // semantic routers have no upstream `model_name` to dispatch.
-        if model.is_routing() || model.is_ensemble() || model.is_semantic() {
-            continue;
+        let mut best = None::<(_, &Arc<ResourceEntry<Model>>, String)>;
+        for entry in &cached.rows {
+            let model = &entry.value;
+            let Some(capture) = wildcard_capture(&model.display_name, requested) else {
+                continue;
+            };
+            // Specificity = literal (non-`*`) length, then the literal in front of
+            // the `*`. Rows that tie on both cannot both match one name.
+            let specificity = (
+                model.display_name.len() - 1,
+                model.display_name.find('*').unwrap_or_default(),
+            );
+            if best.as_ref().is_none_or(|(s, _, _)| specificity > *s) {
+                best = Some((specificity, entry, capture));
+            }
         }
-        let Some(capture) = wildcard_capture(&model.display_name, requested) else {
-            continue;
-        };
-        // Specificity = literal (non-`*`) length; longest wins, first on a tie.
-        let specificity = model.display_name.len() - 1;
-        if best.as_ref().is_none_or(|(s, _, _)| specificity > *s) {
-            let upstream = resolve_upstream_model_name(model, &capture);
-            best = Some((specificity, entry.clone(), upstream));
-        }
-    }
-    best.map(|(_, entry, upstream)| (entry, upstream))
+        best.map(|(_, entry, capture)| {
+            let upstream = resolve_upstream_model_name(&entry.value, &capture);
+            (Arc::clone(entry), upstream)
+        })
+    })
 }
 
 /// Whether `model` is a row that would actually serve the caller-facing
@@ -424,7 +497,7 @@ mod tests {
             table.insert(ResourceEntry::new(id, model, 1));
         }
         AisixSnapshot {
-            models: table,
+            models: table.into(),
             ..Default::default()
         }
     }
@@ -487,6 +560,44 @@ mod tests {
         assert_eq!(resolved.id, "m-narrow");
         // `openai/gpt-*` captures only `4o`.
         assert_eq!(resolved.value.model_name.as_deref(), Some("4o"));
+    }
+
+    #[test]
+    fn wildcard_rows_follow_the_table() {
+        let first = snapshot_with(vec![("m-broad", direct_model("openai/*", Some("*")))]);
+        let served_by = |snap: &AisixSnapshot| {
+            best_wildcard_row(snap, "openai/gpt-4o").map(|(row, _)| row.id.clone())
+        };
+        assert_eq!(served_by(&first).as_deref(), Some("m-broad"));
+
+        let second = AisixSnapshot {
+            models: Arc::new(ResourceTable::clone(&first.models)),
+            ..Default::default()
+        };
+        second.models.insert(ResourceEntry::new(
+            "m-narrow",
+            direct_model("openai/gpt-*", Some("*")),
+            2,
+        ));
+        assert_eq!(served_by(&second).as_deref(), Some("m-narrow"));
+        // A request that still holds the snapshot before is served from that.
+        assert_eq!(served_by(&first).as_deref(), Some("m-broad"));
+
+        second.models.remove("m-narrow");
+        second.models.remove("m-broad");
+        assert_eq!(served_by(&second), None);
+        assert_eq!(served_by(&AisixSnapshot::new()), None);
+    }
+
+    #[test]
+    fn equally_long_wildcards_prefer_the_longer_prefix() {
+        for rows in [["tie-*", "*-end"], ["*-end", "tie-*"]] {
+            let snap = snapshot_with(
+                rows.map(|name| (name, direct_model(name, Some("m"))))
+                    .to_vec(),
+            );
+            assert_eq!(resolve_model(&snap, "tie-x-end").unwrap().id, "tie-*");
+        }
     }
 
     #[test]

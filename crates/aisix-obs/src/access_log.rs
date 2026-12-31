@@ -96,6 +96,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::usage::clip_model_name;
+
 /// `observability.access_log`, installed once by [`crate::init_tracing`].
 /// Checked where every access-log line is written rather than expressed
 /// as a filter directive, so no `RUST_LOG` spelling can bring the lines
@@ -136,7 +138,8 @@ pub struct AccessLog<'a> {
     pub provider: Option<&'a str>,
     /// The model name the CALLER addressed — for a routing group, the group
     /// itself, never the target it dispatched to. See `upstream_model`
-    /// below for the other half.
+    /// below for the other half. Every model name is written cut to
+    /// [`clip_model_name`]'s bound: a wildcard entry lets the caller choose it.
     pub model: Option<&'a str>,
     /// The upstream model id of the target this request last selected, and
     /// the ProviderKey it dispatched through. `requested_model` alone cannot answer
@@ -307,8 +310,8 @@ pub struct McpAccessLog<'a> {
     pub method: Option<&'a str>,
     /// `tools/call` only: the tool name as the caller sent it.
     pub tool: Option<&'a str>,
-    /// `tools/list` only: tools the upstreams returned, summed, before the
-    /// caller's ACL filtered them.
+    /// `tools/list` only: tools the upstreams the caller can reach returned,
+    /// summed, before the caller's ACL filtered them.
     pub tools_total: Option<u32>,
     /// `tools/list` only: tools left after ACL filtering — what the caller
     /// actually received.
@@ -370,8 +373,8 @@ impl AccessLog<'_> {
             downstream_latency_ms = self.latency.as_millis() as u64,
             duration_ms = self.duration.as_millis() as u64,
             provider = self.provider,
-            requested_model = self.model,
-            upstream_model = self.upstream_model,
+            requested_model = self.model.map(clip_model_name),
+            upstream_model = self.upstream_model.map(clip_model_name),
             provider_key_id = self.provider_key_id,
             api_key_id = self.api_key_id,
             prompt_tokens = self.prompt_tokens,
@@ -379,7 +382,7 @@ impl AccessLog<'_> {
             total_tokens = self.total_tokens,
             request_id = self.request_id,
             provider_request_id = self.provider_request_id,
-            served_by_model = self.served_by_model,
+            served_by_model = self.served_by_model.map(clip_model_name),
             routing_attempt_count = self.routing_attempt_count,
             routing_fallback_count = self.routing_fallback_count,
             error_class = self.error_kind,
@@ -413,8 +416,8 @@ impl AccessLog<'_> {
             latency: self.latency,
             duration: self.duration,
             provider: owned(self.provider),
-            model: owned(self.model),
-            upstream_model: owned(self.upstream_model),
+            model: owned(self.model.map(clip_model_name)),
+            upstream_model: owned(self.upstream_model.map(clip_model_name)),
             provider_key_id: owned(self.provider_key_id),
             api_key_id: owned(self.api_key_id),
             prompt_tokens: self.prompt_tokens,
@@ -422,7 +425,7 @@ impl AccessLog<'_> {
             total_tokens: self.total_tokens,
             request_id: self.request_id.to_owned(),
             provider_request_id: owned(self.provider_request_id),
-            served_by_model: owned(self.served_by_model),
+            served_by_model: owned(self.served_by_model.map(clip_model_name)),
             routing_attempt_count: self.routing_attempt_count,
             routing_fallback_count: self.routing_fallback_count,
             error_kind: owned(self.error_kind),
@@ -449,7 +452,8 @@ impl AccessLog<'_> {
 }
 
 /// An owned [`AccessLog`]. The fields the writer completes after the fact
-/// are public; the rest are fixed when the copy is taken.
+/// are public; the rest change only through the `fill_*` methods, and can be
+/// read through [`AccessLogRecord::as_log`].
 #[derive(Debug, Clone)]
 pub struct AccessLogRecord {
     method: String,
@@ -540,7 +544,11 @@ impl AccessLogRecord {
         }
     }
 
-    pub fn emit(&self) {
+    /// The line as it stands now, borrowed. [`AccessLogRecord::emit`] writes
+    /// these fields, and [`Self::semantic`] and the TLS fields with them. For
+    /// a failed request whose `error` is absent or blank, it writes
+    /// [`request_failed_message`] in its place; here, `error` is as stored.
+    pub fn as_log(&self) -> AccessLog<'_> {
         fn borrowed(v: &Option<String>) -> Option<&str> {
             v.as_deref()
         }
@@ -581,7 +589,11 @@ impl AccessLogRecord {
             request_body_bytes: self.request_body_bytes,
             response_body_bytes: self.response_body_bytes,
         }
-        .emit_with(self.semantic.as_ref(), self.tls_protocol, self.tls_group);
+    }
+
+    pub fn emit(&self) {
+        self.as_log()
+            .emit_with(self.semantic.as_ref(), self.tls_protocol, self.tls_group);
     }
 }
 
@@ -997,6 +1009,79 @@ mod tests {
         let mut cancelled = tokenless(499);
         cancelled.fill_tokens_if_absent(200, 5, 1, 6);
         assert_eq!(cancelled.total_tokens, None, "another outcome's counts");
+    }
+
+    /// Every field survives the owned copy, both read back and written, and
+    /// none is swapped with another: no two of them have the same value.
+    #[test]
+    fn record_reads_and_writes_the_line_it_was_copied_from() {
+        let line = AccessLog {
+            method: "POST",
+            path: "/mcp",
+            status: 502,
+            latency: Duration::from_millis(1),
+            duration: Duration::from_millis(2),
+            provider: Some("openai"),
+            model: Some("my-group"),
+            upstream_model: Some("gpt-4o"),
+            provider_key_id: Some("pk-1"),
+            api_key_id: Some("key-1"),
+            prompt_tokens: Some(3),
+            completion_tokens: Some(4),
+            total_tokens: Some(7),
+            request_id: "req-1",
+            provider_request_id: Some("chatcmpl-1"),
+            served_by_model: Some("my-target"),
+            routing_attempt_count: Some(6),
+            routing_fallback_count: Some(5),
+            error_kind: Some("upstream_error"),
+            error: Some("connection refused"),
+            mcp: Some(McpAccessLog {
+                method: Some("tools/list"),
+                tool: Some("search"),
+                tools_total: Some(9),
+                tools_returned: Some(8),
+            }),
+            cache: Some(CacheAccessLog {
+                status: "hit",
+                hit_layer: Some("exact"),
+            }),
+            request_body_bytes: Some(10),
+            response_body_bytes: Some(11),
+        };
+        let mut record = line.to_record();
+        assert_eq!(format!("{:?}", record.as_log()), format!("{line:?}"));
+
+        let writer = VecWriter::default();
+        let subscriber = fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(EnvFilter::new("info"))
+            .finish();
+        with_default(subscriber, || {
+            line.emit();
+            record.emit();
+        });
+        let out = writer.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert_eq!(lines[0], lines[1]);
+        // No other test of this module looks at these in the line.
+        for field in [
+            "prompt_tokens=3",
+            "completion_tokens=4",
+            "mcp_method=\"tools/list\"",
+            "mcp_tool=\"search\"",
+            "tools_total=9",
+            "tools_returned=8",
+        ] {
+            assert!(lines[0].contains(field), "{field}: {out}");
+        }
+
+        // What the writer completes later is read as well.
+        record.request_body_bytes = Some(12);
+        assert_eq!(record.as_log().request_body_bytes, Some(12));
     }
 
     /// The semantic half is completed on the owned record, after the line

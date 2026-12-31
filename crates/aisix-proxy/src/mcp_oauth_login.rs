@@ -154,10 +154,11 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
+        // The other cookies on the line are not this gateway's, and may hold
+        // bytes that are not text.
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
         .find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
+            let (key, value) = std::str::from_utf8(pair).ok()?.split_once('=')?;
             (key.trim() == name).then(|| value.trim())
         })
 }
@@ -431,6 +432,16 @@ pub(crate) async fn begin_relay(
     }
 }
 
+/// Whether `login.client_secret` is there to use, if it is set at all.
+fn has_client_secret(provider: &OidcProvider) -> bool {
+    if let Some(unresolved) = &provider.unresolved_secret {
+        tracing::warn!(target: "aisix::mcp_oauth", provider = %provider.name,
+            reason = %unresolved, "cannot sign a user in");
+        return false;
+    }
+    true
+}
+
 /// The interactive mode's `authorize`: to the trust provider's login.
 pub(crate) async fn begin_login(
     state: &ProxyState,
@@ -443,6 +454,9 @@ pub(crate) async fn begin_login(
     let (Some(login), Some(issuer)) = (&provider.login, &provider.issuer) else {
         return failure_response(snapshot, &oauth.name, UserOAuthFailure::Misconfigured);
     };
+    if !has_client_secret(provider) {
+        return failure_response(snapshot, &oauth.name, UserOAuthFailure::Misconfigured);
+    }
     let keys = match state.mcp_oauth.session_keys_for_sign_in().await {
         Ok(keys) => keys,
         Err(failure) => return failure_response(snapshot, &oauth.name, failure),
@@ -476,6 +490,7 @@ pub(crate) async fn begin_login(
             provider: provider.name.clone(),
             verifier,
             nonce: nonce.clone(),
+            scopes: scopes.clone(),
         },
     );
     location
@@ -516,13 +531,19 @@ async fn handle_login_callback(state: &ProxyState, request: Parts) -> Result<Res
     let (flow, keys) = read_flow(state, &request.headers, param("state")).await?;
     let snapshot = state.snapshot.load();
     let base = crate::mcp_auth::public_base(&snapshot).ok_or_else(misconfigured_page)?;
-    let (provider_name, verifier, nonce) =
+    let (provider_name, verifier, nonce, asked_scopes) =
         match &flow.stage {
             FlowStage::ProviderLogin {
                 provider,
                 verifier,
                 nonce,
-            } => (provider.clone(), verifier.clone(), nonce.clone()),
+                scopes,
+            } => (
+                provider.clone(),
+                verifier.clone(),
+                nonce.clone(),
+                scopes.clone(),
+            ),
             // A reload of the page this answered with.
             FlowStage::Consent { .. } => return Ok(render_consent(&base, &flow)),
             FlowStage::Upstream { .. } => return Err(error_page(
@@ -559,6 +580,9 @@ async fn handle_login_callback(state: &ProxyState, request: Parts) -> Result<Res
             relayed.push(("error_description", description));
         }
         return Ok(back_to_client(&base, &flow, &relayed));
+    }
+    if !has_client_secret(provider) {
+        return Err(misconfigured_page());
     }
     let code = param("code").ok_or_else(|| {
         error_page(
@@ -629,23 +653,22 @@ async fn handle_login_callback(state: &ProxyState, request: Parts) -> Result<Res
             "The identity provider's token belongs to another sign-in.",
         ));
     }
-    // RFC 6749 §5.1: a response without `scope` granted what was asked, and
-    // these were asked.
-    if let Some(granted) = &granted_scope {
-        let granted: Vec<&str> = granted.split_whitespace().collect();
-        if !provider
-            .required_scopes
-            .iter()
-            .all(|required| granted.contains(&required.as_str()))
-        {
-            state
-                .metrics
-                .record_auth_decision("mcp_oauth_login", false, "jwt_scope_missing");
-            return Err(refused(
-                "The identity provider did not grant the access this gateway requires.",
-            ));
+    // RFC 6749 §5.1: a response without `scope` granted what was asked.
+    let scopes = match &granted_scope {
+        Some(granted) => {
+            let granted: Vec<String> = granted.split_whitespace().map(str::to_owned).collect();
+            if !has_required_scopes(provider, &granted) {
+                state
+                    .metrics
+                    .record_auth_decision("mcp_oauth_login", false, "jwt_scope_missing");
+                return Err(refused(
+                    "The identity provider did not grant the access this gateway requires.",
+                ));
+            }
+            granted
         }
-    }
+        None => asked_scopes,
+    };
 
     // On what the session will hold, so a sign-in cannot pass and every later
     // request fail on a claim the session does not keep.
@@ -678,8 +701,18 @@ async fn handle_login_callback(state: &ProxyState, request: Parts) -> Result<Res
         provider: provider.name.clone(),
         identity: principal.subject,
         claims: session_claims,
+        scopes,
     };
     connect_upstream(state, &oauth, &base, &keys, flow, identity, &subject).await
+}
+
+/// Whether a sign-in that was granted `scopes` meets what `provider` requires
+/// now.
+fn has_required_scopes(provider: &OidcProvider, scopes: &[String]) -> bool {
+    provider
+        .required_scopes
+        .iter()
+        .all(|required| scopes.contains(required))
 }
 
 /// What a refused person is told, in terms of what they can act on.
@@ -1136,6 +1169,9 @@ pub(crate) async fn authenticate_session(
     if !session_issuer_is_current(&provider.value, &session.claims) {
         return Err(refused(SESSION_ISSUER_CHANGED));
     }
+    if !has_required_scopes(&provider.value, &session.scopes) {
+        return Err(refused("session_scope_missing"));
+    }
     let principal = session_principal(state, &snapshot, &provider.value, &session.claims).map_err(
         |denial| {
             note_refusal(denial.reason);
@@ -1255,6 +1291,7 @@ pub(crate) async fn token(
                 provider: session.provider.clone(),
                 identity: session.identity.clone(),
                 claims: session.claims.clone(),
+                scopes: session.scopes.clone(),
             };
             let Some(provider) = authorized_provider(state, &snapshot, &identity) else {
                 return invalid_grant();
@@ -1301,6 +1338,7 @@ fn authorized_provider(
         .filter(|entry| entry.value.enabled)
         .filter(|provider| {
             session_issuer_is_current(&provider.value, &identity.claims)
+                && has_required_scopes(&provider.value, &identity.scopes)
                 && session_principal(state, snapshot, &provider.value, &identity.claims)
                     .is_ok_and(|principal| principal.subject == identity.identity)
         })

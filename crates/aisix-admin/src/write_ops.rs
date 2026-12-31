@@ -45,7 +45,7 @@ pub fn new_id() -> String {
 }
 
 pub fn take_request_id(body: &mut Value) -> Result<String, AdminError> {
-    match body.as_object_mut().and_then(|o| o.remove("id")) {
+    match body.as_object_mut().and_then(|o| o.shift_remove("id")) {
         Some(Value::String(id)) => canonical_uuid(&id),
         Some(_) => Err(AdminError::BadRequest(
             "id must be a lowercase hyphenated UUID".into(),
@@ -134,8 +134,14 @@ pub fn generate_plaintext_key() -> String {
     format!("sk-{encoded}")
 }
 
+/// True only when the whole value is a valid secret store reference,
+/// which names a credential without containing it.
+pub(crate) fn is_secret_ref(value: &str) -> bool {
+    aisix_core::models::SecretRef::parse(value).is_ok()
+}
+
 pub fn mask_secret(value: &str) -> String {
-    if crate::yaml_file::is_env_ref(value) {
+    if crate::yaml_file::is_env_ref(value) || is_secret_ref(value) {
         value.to_string()
     } else {
         MASKED_SECRET.to_string()
@@ -146,6 +152,37 @@ pub fn mask_secret(value: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mask_secret_returns_whole_secret_references_verbatim() {
+        for reference in [
+            "$secret://file/openai",
+            "$secret://file/team/openai",
+            "$secret://vault/team/openai#key",
+            "$secret://azure/openai",
+        ] {
+            assert_eq!(mask_secret(reference), reference);
+        }
+        assert_eq!(mask_secret("${VAR}"), "${VAR}");
+        for value in [
+            "",
+            "literal-secret",
+            "***",
+            "Bearer $secret://file/openai",
+            " $secret://file/openai",
+            "$secret://",
+            "$secret://file",
+            "$secret://file/",
+            "$secret://INVALID/openai",
+            "$secret://vault/openai#",
+            "$secret://vault/openai#a#b",
+            "$secret://file/openai?version=1",
+            "$secret://file/openai%20",
+            "$secret://file/openai\n",
+        ] {
+            assert_eq!(mask_secret(value), MASKED_SECRET, "{value:?}");
+        }
+    }
 
     #[test]
     fn uuid_and_body_helpers_reject_bad_input() {

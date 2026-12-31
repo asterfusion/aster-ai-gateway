@@ -54,6 +54,29 @@ impl ChainMember {
             self.guardrail.runs_on_output()
         }
     }
+
+    /// Where a step runs this member ([`Guardrail::steps`]): the whole-text
+    /// checks first, then the local segment checks, then the remote pass.
+    fn pass(&self) -> u8 {
+        if self.guardrail.moderates_segments() {
+            2
+        } else if self.guardrail.checks_local_segments() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Whether what follows this member may have to read another text than it
+    /// was given.
+    fn may_rewrite(&self, input: bool) -> bool {
+        self.guardrail.moderates_segments()
+            || if input {
+                self.guardrail.redacts_input()
+            } else {
+                self.guardrail.redacts_output()
+            }
+    }
 }
 
 #[derive(Clone)]
@@ -79,23 +102,17 @@ pub struct GuardrailChain {
     /// a process-global metrics receiver — this one is read back by the
     /// handler that emits the request's usage event.
     audit: Option<Arc<GuardrailAuditLog>>,
+    /// See [`GuardrailChain::for_unread_content`].
+    unread: bool,
 }
 
-/// Which members a check fold asks, and how.
+/// How a check fold asks its members.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asked {
-    All,
-    /// All, at a call site with no channel to write a mask back: what a mask
-    /// is asked for is recorded as `mask_unsupported`.
+    Plain,
+    /// At a call site with no channel to write a mask back: what a mask is
+    /// asked for is recorded as `mask_unsupported`.
     Unmaskable,
-    /// Those that do not moderate by the segment pass.
-    BesideSegments,
-}
-
-impl Asked {
-    fn asks(self, m: &ChainMember) -> bool {
-        self != Self::BesideSegments || !m.guardrail.moderates_segments()
-    }
 }
 
 /// The message window each member reads, resolved once per fold.
@@ -147,6 +164,7 @@ impl GuardrailChain {
             headroom: None,
             sink: None,
             audit: None,
+            unread: false,
         }
     }
 
@@ -179,6 +197,7 @@ impl GuardrailChain {
             headroom: None,
             sink: None,
             audit: None,
+            unread: false,
         }
     }
 
@@ -249,6 +268,27 @@ impl GuardrailChain {
             audit: None,
             ..self.clone()
         }
+    }
+
+    /// This chain for a check of content the gateway could not read. Its
+    /// members still decide, since a rule may block whatever the text, but a
+    /// member that lets it pass has allowed nothing and is not recorded so.
+    pub fn for_unread_content(&self) -> Self {
+        Self {
+            unread: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether an enforced member masks response text by asking a script or a
+    /// service, which the chain's local [`Guardrail::redact_output_text`]
+    /// does not reproduce.
+    pub fn masks_output_remotely(&self) -> bool {
+        self.members.iter().any(|m| {
+            m.applies(false)
+                && m.guardrail.moderates_segments()
+                && m.guardrail.stream_output_policy().holds_back()
+        })
     }
 
     /// The similarity scores recorded on this request so far
@@ -385,11 +425,7 @@ impl GuardrailChain {
         let mut bypass: Option<String> = None;
         let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
         let narrowed = latest_turn_view_if_needed(&self.members, req);
-        for m in self
-            .members
-            .iter()
-            .filter(|m| m.applies(true) && asked.asks(m))
-        {
+        for m in self.members.iter().filter(|m| m.applies(true)) {
             let started = Instant::now();
             let input = member_input(m, req, &narrowed);
             let (verdict, member_hits, unplaced) = if asked == Asked::Unmaskable {
@@ -417,7 +453,7 @@ impl GuardrailChain {
                 let text = input
                     .messages
                     .iter()
-                    .map(crate::message_scan_text)
+                    .map(crate::message_rule_text)
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -458,11 +494,7 @@ impl GuardrailChain {
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let mut bypass: Option<String> = None;
         let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
-        for m in self
-            .members
-            .iter()
-            .filter(|m| m.applies(false) && asked.asks(m))
-        {
+        for m in self.members.iter().filter(|m| m.applies(false)) {
             let started = Instant::now();
             let (verdict, member_hits, unplaced) = if asked == Asked::Unmaskable {
                 let outcome = m.guardrail.check_output_unmaskable(resp).await;
@@ -515,24 +547,6 @@ impl GuardrailChain {
         (verdict, hits)
     }
 
-    /// [`Guardrail::check_input_observed`] over the members that do not
-    /// moderate by the segment pass, for a call site that runs that pass
-    /// beside it ([`Guardrail::moderate_joined_segments`]).
-    pub async fn check_input_beside_segments(
-        &self,
-        req: &ChatFormat,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_input_observed(req, Asked::BesideSegments).await
-    }
-
-    /// [`Self::check_input_beside_segments`] for the response side.
-    pub async fn check_output_beside_segments(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_output_observed(resp, Asked::BesideSegments).await
-    }
-
     /// Record what an enforcing mask member matched at a call site that
     /// forwards the content unmodified. Nothing was redacted, so this is
     /// an enforced hit of its own and never a `masked` one, and
@@ -564,6 +578,7 @@ impl GuardrailChain {
         Recorders {
             sink: self.sink.as_deref(),
             audit: self.audit.as_deref(),
+            unread: self.unread,
         }
     }
 
@@ -660,6 +675,7 @@ const ACTION_MASK_UNSUPPORTED: &str = "mask_unsupported";
 struct Recorders<'a> {
     sink: Option<&'a dyn GuardrailMetricsSink>,
     audit: Option<&'a GuardrailAuditLog>,
+    unread: bool,
 }
 
 /// Report one member execution. `hits` are the MEMBER's own hits from
@@ -705,6 +721,9 @@ fn record_execution(
         return;
     }
     let (result, error_type) = classify_execution(verdict, masked, hits);
+    if to.unread && result == "allowed" {
+        return;
+    }
     let elapsed = started.elapsed();
     if let Some(sink) = to.sink {
         sink.record_guardrail_execution(&GuardrailExecution {
@@ -748,6 +767,10 @@ fn record_execution(
             _ => result,
         };
         audit.record(&member.name, phase, action, error_type, elapsed, counts);
+    }
+    // A member that could not check one text still masks the others.
+    if let (Some(audit), "bypassed", true, Some(counts)) = (to.audit, result, masked, counts) {
+        audit.record(&member.name, phase, "masked", None, elapsed, counts);
     }
 }
 
@@ -918,11 +941,50 @@ impl Guardrail for GuardrailChain {
                         applied: Vec::new(),
                         sink: self.sink.clone(),
                         audit: self.audit.clone(),
+                        unread: self.unread,
                     }),
                     size_chars,
                     overlap_chars,
                     vouch,
                 }
+            })
+            .collect()
+    }
+
+    fn judges_whole_text(&self, input: bool) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.guardrail.judges_whole_text(input))
+    }
+
+    fn steps(&self, input: bool) -> Vec<Arc<dyn Guardrail>> {
+        let mut steps: Vec<Vec<ChainMember>> = Vec::new();
+        let mut last: Option<&ChainMember> = None;
+        for m in self.members.iter().filter(|m| m.applies(input)) {
+            match (last, steps.last_mut()) {
+                (Some(before), Some(step))
+                    if !before.may_rewrite(input) && before.pass() <= m.pass() =>
+                {
+                    step.push(m.clone())
+                }
+                _ => steps.push(vec![m.clone()]),
+            }
+            last = Some(m);
+        }
+        if steps.len() < 2 {
+            return Vec::new();
+        }
+        steps
+            .into_iter()
+            .map(|members| {
+                Arc::new(GuardrailChain {
+                    members,
+                    headroom: None,
+                    applied: Vec::new(),
+                    sink: self.sink.clone(),
+                    audit: self.audit.clone(),
+                    unread: self.unread,
+                }) as Arc<dyn Guardrail>
             })
             .collect()
     }
@@ -1120,14 +1182,14 @@ impl Guardrail for GuardrailChain {
         &self,
         req: &ChatFormat,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_input_observed(req, Asked::All).await
+        self.fold_input_observed(req, Asked::Plain).await
     }
 
     async fn check_output_observed(
         &self,
         resp: &ChatResponse,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_output_observed(resp, Asked::All).await
+        self.fold_output_observed(resp, Asked::Plain).await
     }
 
     async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
@@ -1250,6 +1312,12 @@ impl Guardrail for GuardrailChain {
         (verdict, hits)
     }
 
+    fn refuses_output_without_text(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.guardrail.refuses_output_without_text())
+    }
+
     fn moderates_segments(&self) -> bool {
         self.members
             .iter()
@@ -1269,6 +1337,16 @@ impl Guardrail for GuardrailChain {
     fn check_local_segments(
         &self,
         segments: &[ScanSegment],
+        input: bool,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        self.check_local_segments_besides(segments, &[], input)
+    }
+
+    /// Each member leaves out its own, so what is recorded is what is returned.
+    fn check_local_segments_besides(
+        &self,
+        segments: &[ScanSegment],
+        counted: &[ScanSegment],
         input: bool,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let phase = if input { "input" } else { "output" };
@@ -1292,7 +1370,8 @@ impl Guardrail for GuardrailChain {
                     segments
                 };
             let started = Instant::now();
-            let (verdict, member_hits) = m.guardrail.check_local_segments(view, input);
+            let (verdict, member_hits) =
+                (m.guardrail).check_local_segments_besides(view, counted, input);
             if !verdict.is_block() {
                 if let Some(counts) = unwritable_mask_counts(m.guardrail.as_ref(), view, input) {
                     record_unplaced(self.recorders(), m, phase, started, &counts);
@@ -1549,6 +1628,16 @@ impl Guardrail for GuardrailChain {
             self.members.iter().filter(|m| m.guardrail.redacts_output()),
             false,
             self.audit.as_deref(),
+        )
+    }
+
+    /// The text was masked, and its hits recorded, where it first appeared.
+    fn redact_output_echo(&self, text: &str) -> Option<Redaction> {
+        fold_redactions(
+            text,
+            self.members.iter().filter(|m| m.guardrail.redacts_output()),
+            false,
+            None,
         )
     }
 }
@@ -2260,6 +2349,7 @@ mod tests {
 
     fn resp(content: &str) -> ChatResponse {
         ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),
@@ -2689,6 +2779,7 @@ mod tests {
                 signed: false,
                 role: crate::SegmentRole::Rewritable,
                 in_latest_turn,
+                message: crate::MessageRef::default(),
             })
             .collect()
     }
@@ -3487,6 +3578,7 @@ mod tests {
             text: "clean".to_owned(),
             role: crate::SegmentRole::Rewritable,
             in_latest_turn: true,
+            message: crate::MessageRef::default(),
         }];
         let texts = ["clean".to_owned()];
 

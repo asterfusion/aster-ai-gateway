@@ -214,6 +214,21 @@ pub trait RateStore: Send + Sync + 'static {
     /// even if the spawn is lost).
     fn release(&self, key: &str, member: &str);
 
+    /// Release a reservation while indicating whether its layer configured a
+    /// concurrency cap (`has_concurrency_slot`). Local `in_flight` counters
+    /// are always decremented, while shared backends may skip remote slot
+    /// removal when the layer could never have acquired a remote concurrency
+    /// slot.
+    fn release_reservation(&self, key: &str, member: &str, _has_concurrency_slot: bool) {
+        self.release(key, member);
+    }
+
+    /// Release the slot an [`Self::acquire`] may have taken for `member`
+    /// although its caller was dropped before the answer came. Only a store
+    /// that suspends between asking and answering needs it, and only for the
+    /// shared slot: nothing was counted in this process.
+    fn release_unanswered(&self, _key: &str, _member: &str) {}
+
     /// Post-stream token accounting: add `tokens` to tpm/tpd only (no
     /// concurrency change). Sync so it can run from the synchronous SSE
     /// completion callback; the Redis impl makes it fire-and-forget.

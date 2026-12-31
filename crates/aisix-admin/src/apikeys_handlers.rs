@@ -287,7 +287,7 @@ pub async fn update_apikey(
     check_if_match(&headers, &current.value)?;
     let mut value = parse_body(&body)?;
     if let Some(obj) = value.as_object_mut() {
-        obj.remove("id");
+        obj.shift_remove("id");
         if let Some(hash) = obj.get("key_hash").and_then(Value::as_str) {
             if hash != current.value.key_hash {
                 return Err(AdminError::BadRequest(
@@ -381,6 +381,44 @@ mod tests {
     fn public(doc: serde_json::Value) -> serde_json::Value {
         let key: ApiKey = serde_json::from_value(doc).unwrap();
         serde_json::to_value(PublicApiKey::from(key)).unwrap()
+    }
+
+    /// Everything an operator needs to read a key's permissions, compared
+    /// against the published schema so a field added to `ApiKey` has to be
+    /// shown here or excluded by name.
+    #[test]
+    fn every_field_of_a_stored_key_is_shown() {
+        let doc = serde_json::json!({
+            "key_hash": "h",
+            "display_name": "n",
+            "allowed_models": ["m"],
+            "allowed_model_ids": ["i"],
+            "allow_all_models": true,
+            "rate_limit": {"rpm": 1},
+            "mcp_access": {"allow": ["*"]},
+            "mcp_rate_limits": {"s": {"rpm": 1}},
+            "mcp_rate_limits_by_id": {"i": {"rpm": 1}},
+            "allowed_agents": ["a"],
+            "allowed_routes": ["*"],
+            "team_id": "t",
+            "user_id": "u",
+            "user_name": "un",
+            "tags": {"department": "rnd"},
+            "jwt_provider": "p",
+            "jwt_subject": "s",
+            "expires_at": "2030-01-01T00:00:00Z",
+            "disabled": true,
+        });
+        let fields = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(public(doc.clone()), doc);
+
+        let openapi: serde_json::Value =
+            serde_json::from_str(crate::openapi::merged_openapi()).unwrap();
+        let schemas = &openapi["components"]["schemas"];
+        assert_eq!(fields(&schemas["ApiKey"]["properties"]), fields(&doc));
+        assert_eq!(fields(&schemas["PublicApiKey"]["properties"]), fields(&doc));
     }
 
     #[test]

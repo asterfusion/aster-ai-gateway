@@ -644,3 +644,106 @@ async fn create_rejects_client_supplied_key_hash() {
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn provider_key_crud_returns_and_preserves_secret_store_refs() {
+    let seeded = seed_yaml().replace("${OPENAI_API_KEY}", "\"$secret://file/seeded\"");
+    let fx = Fixture::with_yaml(&seeded);
+    let stored = |id: &str| {
+        fx.state
+            .write_backend
+            .as_ref()
+            .unwrap()
+            .raw_provider_api_key(id)
+            .unwrap()
+    };
+
+    async fn expect(
+        fx: &Fixture,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        status: StatusCode,
+    ) -> Value {
+        let resp = run(fx.state.clone(), auth_req(method, uri, body)).await;
+        let actual = resp.status();
+        let value = body_json(resp).await;
+        assert_eq!(actual, status, "{method} {uri}: {value}");
+        value
+    }
+
+    let payload =
+        |key: &str| json!({"display_name": "referenced", "provider": "openai", "api_key": key});
+    let list = "/admin/v1/provider_keys";
+    let created = expect(
+        &fx,
+        "POST",
+        list,
+        Some(payload("$secret://file/openai")),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created["value"]["api_key"], "$secret://file/openai");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("{list}/{id}");
+    assert_eq!(stored(&id), "$secret://file/openai");
+
+    let got = expect(&fx, "GET", &uri, None, StatusCode::OK).await;
+    assert_eq!(got["value"]["api_key"], "$secret://file/openai");
+
+    let listed_key = |listed: &Value, wanted: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == wanted)
+            .unwrap()["value"]["api_key"]
+            .clone()
+    };
+    let listed = expect(&fx, "GET", list, None, StatusCode::OK).await;
+    assert_eq!(listed_key(&listed, &id), "$secret://file/openai");
+    assert_eq!(listed_key(&listed, PK_ID), "$secret://file/seeded");
+
+    for (sent, expected_stored, expected_shown) in [
+        (
+            "$secret://file/team/other",
+            "$secret://file/team/other",
+            "$secret://file/team/other",
+        ),
+        (
+            "***",
+            "$secret://file/team/other",
+            "$secret://file/team/other",
+        ),
+        ("literal-secret", "literal-secret", "***"),
+        ("***", "literal-secret", "***"),
+        (
+            "$secret://file/openai",
+            "$secret://file/openai",
+            "$secret://file/openai",
+        ),
+        (
+            "${OPENAI_API_KEY}",
+            "${OPENAI_API_KEY}",
+            "${OPENAI_API_KEY}",
+        ),
+    ] {
+        let updated = expect(&fx, "PUT", &uri, Some(payload(sent)), StatusCode::OK).await;
+        assert_eq!(updated["value"]["api_key"], expected_shown, "PUT {sent}");
+        assert_eq!(stored(&id), expected_stored, "PUT {sent}");
+        let got = expect(&fx, "GET", &uri, None, StatusCode::OK).await;
+        assert_eq!(
+            got["value"]["api_key"], expected_shown,
+            "GET after PUT {sent}"
+        );
+    }
+
+    // Without a file backend (as in etcd mode), the store's own value is masked
+    // by the same rules.
+    let mut without_file = fx.state.clone();
+    without_file.write_backend = None;
+    let resp = run(without_file, auth_req("GET", list, None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed = body_json(resp).await;
+    assert_eq!(listed_key(&listed, PK_ID), "$secret://file/seeded");
+}

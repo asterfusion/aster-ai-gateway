@@ -98,7 +98,8 @@ pub struct A2aAgent {
     /// otherwise do with it. Naming the credential slot `auth_type` would
     /// fill — `authorization` for `bearer`, `x-api-key` for `api_key` — hands
     /// the agent the caller's own credential in place of the gateway's, never
-    /// both. That is what lets an internal agent that already authorizes on
+    /// both; so does a caller's `authorization`, `x-api-key`, `api-key` or
+    /// `x-goog-api-key` in another slot than the gateway's. That is what lets an internal agent that already authorizes on
     /// the end user's `Authorization` keep doing so unchanged. An agent that
     /// validates the `aud` claim will reject a token minted for the gateway.
     ///
@@ -123,6 +124,11 @@ pub struct A2aAgent {
     /// be reached.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+
+    /// Set while a credential of this row is a secret reference with no
+    /// value. Never part of the document.
+    #[serde(skip)]
+    pub unresolved_secret: Option<crate::models::UnresolvedSecret>,
 
     /// Filled in by the snapshot loader from the etcd key path.
     #[serde(skip)]
@@ -460,6 +466,7 @@ mod tests {
             timeout_ms: None,
             forward_client_headers: Vec::new(),
             enabled: true,
+            unresolved_secret: None,
             runtime_id: String::new(),
         };
         let s = serde_json::to_string(&original).unwrap();

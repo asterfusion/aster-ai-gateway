@@ -1,6 +1,6 @@
 //! Handlers for `/admin/v1/guardrails`: list, get, create, replace,
 //! and delete. All responses redact credential fields to `***` unless the
-//! on-disk value is a single `${VAR}` reference.
+//! on-disk value is a valid secret store reference or a single `${VAR}` reference.
 
 use aisix_core::models::{BedrockAWSCredentials, GuardrailKind};
 use aisix_core::resource::ResourceEntry;
@@ -33,7 +33,7 @@ pub(crate) fn is_exact_env_ref(value: &str) -> bool {
 
 fn mask_guardrail_secret(raw: Option<&str>) -> String {
     match raw {
-        Some(s) if is_exact_env_ref(s) => s.to_string(),
+        Some(s) if is_exact_env_ref(s) || crate::write_ops::is_secret_ref(s) => s.to_string(),
         _ => MASKED_SECRET.to_string(),
     }
 }
@@ -50,7 +50,7 @@ fn raw_str<'a>(obj: Option<&'a Map<String, Value>>, field: &str) -> Option<&'a s
     obj?.get(field)?.as_str()
 }
 
-/// Redact every secret field on `entry` in place, preserving exact `${VAR}`
+/// Redact every secret field on `entry` in place, preserving secret store references and exact `${VAR}`
 /// references when `raw` holds the on-disk document for the same kind.
 pub(crate) fn redact_guardrail_entry(
     mut entry: ResourceEntry<Guardrail>,
@@ -203,7 +203,7 @@ pub(crate) fn normalize_guardrail_put_body(value: &mut Value) {
     let Some(obj) = value.as_object_mut() else {
         return;
     };
-    obj.remove("id");
+    obj.shift_remove("id");
     let kind = obj
         .get("kind")
         .and_then(Value::as_str)
@@ -214,7 +214,7 @@ pub(crate) fn normalize_guardrail_put_body(value: &mut Value) {
         "aliyun_text_moderation" | "aliyun_ai_guardrail" | "lakera" | "openai_moderation"
     ) && matches!(obj.get("endpoint"), Some(Value::Null))
     {
-        obj.remove("endpoint");
+        obj.shift_remove("endpoint");
     }
     if kind == "semantic" {
         let has_id = obj
@@ -223,7 +223,7 @@ pub(crate) fn normalize_guardrail_put_body(value: &mut Value) {
             .is_some_and(|s| !s.is_empty());
         let empty_name = obj.get("embedding_model").and_then(Value::as_str) == Some("");
         if has_id && empty_name {
-            obj.remove("embedding_model");
+            obj.shift_remove("embedding_model");
         }
     }
 }
@@ -482,4 +482,37 @@ pub async fn delete_guardrail(
         })
         .await?;
     Ok(Json(serde_json::json!({"deleted": true, "id": id})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guardrail_masking_returns_whole_references_verbatim() {
+        for reference in [
+            "${VAR}",
+            "$secret://file/guardrail",
+            "$secret://vault/team/guardrail#key",
+        ] {
+            assert_eq!(mask_guardrail_secret(Some(reference)), reference);
+        }
+        for value in [
+            "",
+            "literal-secret",
+            "prefix-${VAR}",
+            "Bearer $secret://file/guardrail",
+            "$secret://",
+            "$secret://file/",
+            "$secret://vault/guardrail#",
+            "$secret://file/guardrail\n",
+        ] {
+            assert_eq!(
+                mask_guardrail_secret(Some(value)),
+                MASKED_SECRET,
+                "{value:?}"
+            );
+        }
+        assert_eq!(mask_guardrail_secret(None), MASKED_SECRET);
+    }
 }

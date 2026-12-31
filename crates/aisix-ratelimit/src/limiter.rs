@@ -155,7 +155,15 @@ impl Limiter {
         limits: &RateLimit,
     ) -> Result<Reservation, RateLimitError> {
         let member = self.next_member();
-        let stamp = self.store.acquire(key, limits, &member).await?;
+        let mut pending = PendingAcquire {
+            store: limits.concurrency.is_some().then_some(&*self.store),
+            key,
+            member: &member,
+        };
+        let acquired = self.store.acquire(key, limits, &member).await;
+        pending.store = None;
+        drop(pending);
+        let stamp = acquired?;
         let has_concurrency_slot = limits.concurrency.is_some();
         // Keep this state from acquire onward. A slow upstream-header phase
         // can discover a missing Redis member before the response is known
@@ -205,6 +213,24 @@ impl Limiter {
     /// nothing meaningful to report. Read-only — affects no counters.
     pub async fn peek(&self, key: &str, limits: &RateLimit) -> Option<RateLimitStatus> {
         self.store.peek(key, limits).await
+    }
+}
+
+/// Gives back the concurrency slot of an acquire whose answer nobody waited
+/// for: the caller went away while a shared store was still replying, so the
+/// slot may have been taken with no [`Reservation`] to release it.
+struct PendingAcquire<'a> {
+    /// `None` once the acquire has answered.
+    store: Option<&'a dyn RateStore>,
+    key: &'a str,
+    member: &'a str,
+}
+
+impl Drop for PendingAcquire<'_> {
+    fn drop(&mut self) {
+        if let Some(store) = self.store {
+            store.release_unanswered(self.key, self.member);
+        }
     }
 }
 
@@ -359,6 +385,11 @@ impl Reservation {
     pub async fn commit_tokens(mut self, charge: TokenCharge) {
         self.stop_refresh();
         let tokens = charge.counted(self.exclude_estimated);
+        if tokens == 0 && !self.has_concurrency_slot {
+            // A shared store has nothing to write, so the caller does not
+            // wait for it. The drop settles what this process counted.
+            return;
+        }
         self.store
             .commit(&self.key, tokens, &self.member, self.window_type)
             .await;
@@ -385,7 +416,8 @@ impl Drop for Reservation {
         if self.committed {
             return;
         }
-        self.store.release(&self.key, &self.member);
+        self.store
+            .release_reservation(&self.key, &self.member, self.has_concurrency_slot);
     }
 }
 
@@ -517,7 +549,12 @@ impl MultiReservation {
                 } else if let Some(task) = spawn_lease_loss_forwarder(source, lease_loss.clone()) {
                     lease_loss_tasks.push(task);
                 }
-                (store, r.key.clone(), r.member.clone())
+                (
+                    store,
+                    r.key.clone(),
+                    r.member.clone(),
+                    r.has_concurrency_slot,
+                )
             })
             .collect();
         StreamConcurrencyGuard {
@@ -543,8 +580,8 @@ impl std::fmt::Debug for MultiReservation {
 /// cancelled — instead of at handler return. See
 /// [`MultiReservation::into_stream_hold`].
 pub struct StreamConcurrencyGuard {
-    /// `(store, key, member)` per held layer.
-    holds: Vec<(Arc<dyn RateStore>, String, String)>,
+    /// `(store, key, member, has_concurrency_slot)` per held layer.
+    holds: Vec<(Arc<dyn RateStore>, String, String, bool)>,
     /// Renews the lease used by shared stores while this guard owns a live
     /// stream. These tasks began at reservation acquisition and are stopped
     /// before terminal release to prevent a late renewal from racing teardown.
@@ -577,8 +614,8 @@ impl StreamConcurrencyGuard {
         for task in self.lease_loss_tasks.drain(..) {
             task.abort();
         }
-        for (store, key, member) in &self.holds {
-            store.release(key, member);
+        for (store, key, member, has_concurrency_slot) in &self.holds {
+            store.release_reservation(key, member, *has_concurrency_slot);
         }
     }
 }
@@ -611,6 +648,7 @@ mod tests {
     struct LeaseRefreshStore {
         inner: LocalStore<TestClock>,
         refreshes: AtomicU64,
+        commits: AtomicU64,
         outcome: StreamLeaseRefresh,
     }
 
@@ -619,6 +657,7 @@ mod tests {
             Self {
                 inner: LocalStore::with_clock(TestClock::new(100)),
                 refreshes: AtomicU64::new(0),
+                commits: AtomicU64::new(0),
                 outcome,
             }
         }
@@ -646,6 +685,7 @@ mod tests {
             member: &str,
             window_type: RateLimitWindowType,
         ) {
+            self.commits.fetch_add(1, Ordering::Relaxed);
             self.inner.commit(key, tokens, member, window_type).await;
         }
 
@@ -716,6 +756,27 @@ mod tests {
             tpd: None,
             concurrency: None,
             window_type: RateLimitWindowType::Fixed,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_asks_the_store_only_for_tokens_or_a_slot() {
+        for (limits, tokens, commits) in [
+            (limits(Some(9), Some(9), None), 0, 0),
+            (limits(Some(9), Some(9), None), 5, 1),
+            (limits(Some(9), Some(9), Some(1)), 0, 1),
+        ] {
+            let store = Arc::new(LeaseRefreshStore::new(StreamLeaseRefresh::Renewed));
+            let limiter = Limiter::with_store(store.clone());
+            let reservation = limiter.pre_commit("k", &limits).await.unwrap();
+            reservation
+                .commit_tokens(TokenCharge::reported(tokens))
+                .await;
+            assert_eq!(store.commits.load(Ordering::Relaxed), commits);
+            let status = limiter.peek("k", &limits).await.unwrap();
+            // The request still counts, and nothing is in flight any more.
+            let is = (status.rpm_used, status.tpm_used, status.in_flight);
+            assert_eq!(is, (1, tokens, 0));
         }
     }
 

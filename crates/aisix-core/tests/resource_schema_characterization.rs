@@ -1213,7 +1213,9 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/definitions/BedrockAWSCredentials/oneOf/0/dependencies",
             "/definitions/BedrockAWSCredentials/oneOf/2/dependencies",
             "/oneOf/10/allOf",
+            "/oneOf/10/properties/allow_examples/items/minLength",
             "/oneOf/10/properties/allow_threshold/default",
+            "/oneOf/10/properties/deny_examples/items/minLength",
             "/oneOf/10/properties/deny_threshold/default",
             "/oneOf/11/properties/script/default",
             "/oneOf/12/required",
@@ -1301,6 +1303,22 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/properties/tags/maxProperties",
             "/properties/tags/propertyNames",
             "/properties/tags/type",
+        ],
+    ),
+    (
+        "secret_store",
+        &[
+            "/allOf/0/then/not",
+            "/allOf/1/then/not",
+            "/allOf/2/then/not",
+            "/allOf/3/then/not",
+            "/definitions/AwsStoreAuth/oneOf/0/dependencies",
+            "/definitions/AwsStoreAuth/oneOf/1/dependencies",
+            "/definitions/AwsStoreConfig/properties/endpoint_url/pattern",
+            "/definitions/AzureStoreConfig/if",
+            "/definitions/AzureStoreConfig/properties/vault_url/pattern",
+            "/definitions/AzureStoreConfig/then",
+            "/definitions/VaultStoreConfig/properties/address/pattern",
         ],
     ),
     (
@@ -1636,6 +1654,14 @@ const UNKNOWN_FIELD_TOLERANCE: &[Probe] = &[
         resource: "id_signing_key",
         pointer: "",
         document: || json!({"secret": "0123456789abcdef0123456789abcdef"}),
+    },
+    Probe {
+        resource: "secret_store",
+        pointer: "/vault/auth",
+        document: || {
+            json!({"name": "v", "type": "vault",
+                   "vault": {"address": "https://v", "auth": {"type": "token", "token": "t"}}})
+        },
     },
 ];
 

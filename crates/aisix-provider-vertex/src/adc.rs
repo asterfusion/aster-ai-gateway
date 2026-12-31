@@ -43,15 +43,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use aisix_gateway::bridge::TokenIssuer;
+use aisix_gateway::token_cache::MINT_TIMEOUT;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use serde::Deserialize;
 
 use crate::token_mint::{ServiceAccountKey, TokenMinter, TokenResponse, VERTEX_SCOPE};
 
 /// Reads one environment variable; empty values read as unset.
-pub(crate) type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-pub(crate) fn process_env() -> EnvReader {
+/// The gateway's own environment.
+pub fn process_env() -> EnvReader {
     Arc::new(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
 }
 
@@ -109,7 +111,7 @@ struct ImpersonatedServiceAccount {
 /// The bound on a mint from a credential file: one naming an executable
 /// source may run it for up to its own `timeout_millis` before the token
 /// exchange starts. Any other file's mint keeps the ordinary bound.
-const FILE_MINT_TIMEOUT: std::time::Duration = crate::token_mint::MINT_TIMEOUT.saturating_add(
+const FILE_MINT_TIMEOUT: std::time::Duration = MINT_TIMEOUT.saturating_add(
     std::time::Duration::from_millis(*crate::adc_external::EXECUTABLE_TIMEOUT_RANGE_MS.end()),
 );
 
@@ -120,27 +122,58 @@ struct ImpersonatedToken {
     expire_time: String,
 }
 
+/// Where the chain found a credential.
+#[derive(Clone)]
+enum Source {
+    File(String),
+    MetadataServer(String),
+}
+
 impl TokenMinter {
-    /// A Google access token for Vertex AI from the gateway's environment.
+    /// A Google access token from the gateway's environment.
     pub(crate) async fn get_default_chain_token(&self) -> Result<String, BridgeError> {
+        let source = self.source().await;
+        let (key, budget) = match &source {
+            Source::File(path) => (["adc_file", path], FILE_MINT_TIMEOUT),
+            Source::MetadataServer(host) => (["metadata_server", host], MINT_TIMEOUT),
+        };
+        self.cache
+            .get(credential_fingerprint(&key), budget, || {
+                let (minter, source) = (self.clone(), source.clone());
+                async move { minter.mint_from(&source).await }
+            })
+            .await
+    }
+
+    /// [`Self::get_default_chain_token`] past the cache.
+    pub(crate) async fn mint_default_chain(&self) -> Minted {
+        self.mint_from(&self.source().await).await
+    }
+
+    /// The bound on [`Self::mint_default_chain`] when a file decides it.
+    pub(crate) async fn file_time_limit(&self) -> Option<std::time::Duration> {
+        matches!(self.source().await, Source::File(_)).then_some(FILE_MINT_TIMEOUT)
+    }
+
+    async fn source(&self) -> Source {
         let file = match (self.env)("GOOGLE_APPLICATION_CREDENTIALS") {
             Some(path) => Some(path),
             None => self.well_known_file().await,
         };
         match file {
-            Some(path) => {
-                let key = credential_fingerprint(&["adc_file", &path]);
-                self.cached_within(key, FILE_MINT_TIMEOUT, self.mint_from_file(&path))
-                    .await
-            }
-            None => {
-                let host = (self.env)("GCE_METADATA_HOST")
+            Some(path) => Source::File(path),
+            None => Source::MetadataServer(
+                (self.env)("GCE_METADATA_HOST")
                     .or_else(|| (self.env)("GCE_METADATA_ROOT"))
-                    .unwrap_or_else(|| DEFAULT_METADATA_HOST.to_string());
-                let key = credential_fingerprint(&["metadata_server", &host]);
-                self.cached(key, self.mint_from_metadata_server(&host))
-                    .await
-            }
+                    .unwrap_or_else(|| DEFAULT_METADATA_HOST.to_string()),
+            ),
+        }
+    }
+
+    async fn mint_from(&self, source: &Source) -> Minted {
+        match source {
+            Source::File(path) => self.mint_from_file(path).await,
+            Source::MetadataServer(host) => self.mint_from_metadata_server(host).await,
         }
     }
 
@@ -170,8 +203,7 @@ impl TokenMinter {
         if runs_an_executable(&value) {
             self.mint_credential(value).await
         } else {
-            crate::token_mint::within(crate::token_mint::MINT_TIMEOUT, self.mint_credential(value))
-                .await
+            aisix_gateway::token_cache::within(MINT_TIMEOUT, self.mint_credential(value)).await
         }
     }
 
@@ -289,10 +321,7 @@ fn runs_an_executable(credential: &serde_json::Value) -> bool {
 
 /// Send a token request and read `{access_token, expires_in}`.
 pub(crate) async fn token_exchange(req: reqwest::RequestBuilder) -> Minted {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+    let resp = BridgeError::send_token_exchange(PHASE, req).await?;
     if !resp.status().is_success() {
         return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
     }
@@ -319,14 +348,15 @@ pub(crate) async fn impersonate(
     let body = aisix_gateway::json_body(&body).map_err(|e| {
         credential_error(format_args!("cannot encode the impersonation request: {e}"))
     })?;
-    let resp = client
-        .post(endpoint)
-        .bearer_auth(source_token)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+    let resp = BridgeError::send_token_exchange(
+        PHASE,
+        client
+            .post(endpoint)
+            .bearer_auth(source_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body),
+    )
+    .await?;
     if !resp.status().is_success() {
         return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
     }
@@ -538,7 +568,7 @@ pub(crate) mod tests {
             assert!(err.contains("did not finish within 30s"), "{name}: {err}");
             assert_eq!(
                 started.elapsed().as_secs(),
-                crate::token_mint::MINT_TIMEOUT.as_secs(),
+                MINT_TIMEOUT.as_secs(),
                 "{name}"
             );
         }

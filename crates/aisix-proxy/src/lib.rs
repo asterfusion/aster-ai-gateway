@@ -27,6 +27,7 @@
 mod a2a;
 mod a2a_output;
 mod answer_finish;
+mod answer_json;
 mod attempt;
 mod attribution;
 mod audio;
@@ -53,6 +54,7 @@ mod ensemble;
 mod error;
 mod error_translate;
 mod estimate_pool;
+mod form_body;
 pub use estimate_pool::configure as configure_estimate_pool;
 mod gemini;
 #[cfg(test)]
@@ -65,11 +67,13 @@ mod headroom;
 pub mod health;
 mod held_content;
 mod host;
+mod hosted_tools;
 mod http_client;
 mod images;
 mod images_edits;
 mod job_ids;
 mod jobs;
+mod json;
 mod json_splice;
 mod jwt;
 mod jwt_index;
@@ -91,6 +95,7 @@ mod redact;
 mod reject;
 mod render;
 mod request_body_account;
+mod request_body_stall;
 mod request_file_ids;
 mod request_id;
 mod request_metrics;
@@ -109,6 +114,7 @@ mod sse_diagnostics;
 pub mod sse_keepalive;
 mod sse_window;
 mod state;
+mod stream_tail;
 mod stream_timeout;
 mod stream_window;
 #[cfg(test)]
@@ -144,6 +150,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
+use tower::ServiceBuilder;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 /// Product token emitted in the `Server` response header. Format follows
@@ -165,6 +172,7 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/readyz", get(readyz))
         .route("/v1/models", get(models::list_models))
         .route("/v1beta/models/*model_action", any(gemini::entry))
+        .route("/v1/models/*model_action", any(gemini::entry))
         .route("/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action", any(gemini::entry))
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
@@ -403,24 +411,28 @@ fn apply_shared_proxy_layers(
     state: &ProxyState,
     body_limit: usize,
 ) -> Router<ProxyState> {
-    router
-        .layer(if body_limit > 0 {
-            axum::extract::DefaultBodyLimit::max(body_limit)
-        } else {
-            axum::extract::DefaultBodyLimit::disable()
-        })
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_request_body_limit,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            record_request_telemetry,
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::SERVER,
-            SERVER_HEADER_VALUE.clone(),
-        ))
+    // One `layer` call for all four: each one boxes the service and its
+    // future once more. A `ServiceBuilder` lists them outermost first.
+    router.layer(
+        ServiceBuilder::new()
+            .layer(SetResponseHeaderLayer::overriding(
+                header::SERVER,
+                SERVER_HEADER_VALUE.clone(),
+            ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                record_request_telemetry,
+            ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                enforce_request_body_limit,
+            ))
+            .layer(if body_limit > 0 {
+                axum::extract::DefaultBodyLimit::max(body_limit)
+            } else {
+                axum::extract::DefaultBodyLimit::disable()
+            }),
+    )
 }
 
 /// Collapse a raw request path to a fixed route template so metric labels
@@ -433,6 +445,7 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
     }
     match path {
         "/v1beta/models/*model_action"
+        | "/v1/models/*model_action"
         | "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action" => {
             gemini::ENDPOINT
         }
@@ -506,9 +519,28 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
         // labels as the passthrough_route family; unclaimed paths reach
         // the router's miss path and are labelled here only by the
         // pre-routing in-flight gauge, which must stay bounded (#451).
+        // The label itself reads as itself, for a caller that already has it.
+        "/passthrough_route" => "/passthrough_route",
         _ if path.starts_with("/passthrough/") => "/passthrough_route",
         _ => "other",
     }
+}
+
+/// The endpoint label of a request: the passthrough family's when a route
+/// claimed it before routing, whatever typed route its path looks like.
+fn request_endpoint_label<B>(request: &Request<B>) -> &'static str {
+    if is_passthrough_dispatch(request) {
+        "/passthrough_route"
+    } else {
+        normalize_endpoint_label(request.uri().path())
+    }
+}
+
+fn is_passthrough_dispatch<B>(request: &Request<B>) -> bool {
+    request
+        .extensions()
+        .get::<passthrough_route::PassthroughDispatch>()
+        .is_some()
 }
 
 /// Protocol family a route speaks, keyed off the normalized endpoint label.
@@ -547,6 +579,8 @@ fn inbound_protocol_for_endpoint(endpoint: &str) -> &'static str {
     }
 }
 
+/// Counts one request in `aisix_proxy_in_flight_requests`, until its response
+/// body is done with (a stream is still in flight after its handler returned).
 struct InFlightGuard {
     metrics: std::sync::Arc<aisix_obs::Metrics>,
     /// Bounded route template + protocol family — both `'static` by
@@ -574,14 +608,11 @@ impl InFlightGuard {
 
 /// Holds the process-wide drain count up for one request.
 ///
-/// Deliberately separate from [`InFlightGuard`]: that one feeds
-/// `aisix_proxy_in_flight_requests` and keeps its established semantics of
-/// ending when the handler returns, so the published gauge does not shift
-/// meaning. The drain gate has to span the **response body** instead — a
-/// streaming body is polled after the middleware returns, so a guard
-/// released there would read zero while SSE bytes are still flowing and
-/// let the shutdown coordinator close the listener under exactly the
-/// traffic the drain window exists to protect.
+/// It spans the response body: a streaming body is polled after the
+/// middleware returns, so a guard released there would read zero while SSE
+/// bytes are still flowing and let the shutdown coordinator close the
+/// listener under exactly the traffic the drain window exists to protect.
+/// Unlike [`InFlightGuard`] a WebSocket session holds one too.
 pub(crate) struct DrainGuard {
     livez: std::sync::Arc<health::LivezState>,
 }
@@ -623,7 +654,8 @@ const CLIENT_DISCONNECTED_KIND: &str = "client_disconnected";
 /// service hop (and one of two route-normalize calls) disappears.
 ///
 /// In-flight gauge: incremented before the inner service runs,
-/// decremented on guard drop — including cancellation.
+/// decremented on guard drop — once the response body is done with, or on
+/// cancellation.
 ///
 /// Client-cancel: records a request whose caller hung up before the
 /// response head was written. Every endpoint logs, meters and emits its
@@ -648,8 +680,7 @@ const CLIENT_DISCONNECTED_KIND: &str = "client_disconnected";
 /// each handler also keeps the endpoint family from drifting the way the
 /// request-id header did before `ensure_request_id` (see request_id.rs).
 /// On cancellation the in-flight guard (declared later) drops first,
-/// then the cancel guard emits — the same order the nested layers
-/// produced.
+/// then the cancel guard emits.
 ///
 /// This is NOT the streaming-disconnect path: once SSE bytes flow the
 /// response head is already committed, so the handler has logged and the
@@ -690,8 +721,11 @@ async fn record_request_telemetry(
     // attacker-controlled — the `/passthrough/:provider/*rest` wildcard
     // suffix (or any 404 path) would otherwise let an unauthenticated
     // caller mint unbounded Prometheus time series (#451).
-    let endpoint = normalize_endpoint_label(request.uri().path());
+    let endpoint = request_endpoint_label(&request);
+    // A streamed answer's wire follows the path, whoever claimed it.
+    let output_endpoint = normalize_endpoint_label(request.uri().path());
     let version = request.version();
+    let expects_continue = request.headers().contains_key(header::EXPECT);
     // The cell the handler fills in as it resolves the model and picks a
     // target, so this layer can attribute a cancelled request to them
     // (AISIX-Cloud#1317). Installed here because a cancelled handler
@@ -707,15 +741,7 @@ async fn record_request_telemetry(
         .map(|r| r.0.clone())
         .unwrap_or_default();
     let started = std::time::Instant::now();
-    let surface = if request
-        .extensions()
-        .get::<passthrough_route::PassthroughDispatch>()
-        .is_some()
-    {
-        Some(operation::PASSTHROUGH)
-    } else {
-        operation::surface_for_endpoint(endpoint)
-    };
+    let surface = operation::surface_for_endpoint(endpoint);
     let sse = sse_diagnostics::SseRequest::new(
         &state,
         &snapshot,
@@ -736,6 +762,7 @@ async fn record_request_telemetry(
             usage_attr::content_cap(&snapshot),
             request_id.clone(),
         )
+        .started_at(started)
         .with_sse(sse)
         .with_downstream_tls(downstream_tls),
     );
@@ -744,10 +771,20 @@ async fn record_request_telemetry(
     // request span this middleware runs in, since the guard writes it from
     // `Drop`.
     attribution.track(tracing::Span::current());
+    let declared_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let (abandoned_tx, abandoned) = tokio::sync::oneshot::channel();
     let request = request.map(|body| {
         axum::body::Body::new(RequestBodyCounter {
             inner: body,
             cell: attribution.clone(),
+            begun: false,
+            declared_length,
+            received: 0,
+            abandoned: Some(abandoned_tx),
         })
     });
     let mut guard = ClientCancelGuard {
@@ -767,7 +804,7 @@ async fn record_request_telemetry(
             .cloned(),
         started,
     };
-    let _in_flight = InFlightGuard::new(
+    let in_flight = InFlightGuard::new(
         state.metrics.clone(),
         endpoint,
         inbound_protocol_for_endpoint(endpoint),
@@ -799,10 +836,34 @@ async fn record_request_telemetry(
             "request arrived while draining"
         );
     }
-    let mut response = attribution::scope(attribution, next.run(request)).await;
+    let handled = tokio::select! {
+        biased;
+        response = attribution::scope(attribution, next.run(request)) => Some(response),
+        // Drops the handler, as hyper does when the caller leaves later.
+        Ok(()) = abandoned => None,
+    };
+    let Some(mut response) = handled else {
+        drop(guard);
+        return axum::response::IntoResponse::into_response(axum::http::StatusCode::BAD_REQUEST);
+    };
     // The head exists; from here the guard rides the body (see `GuardPhase`).
+    if let Some(unread) = guard.attribution.handler_returned() {
+        let discarded = guard.attribution.request_body_discarded();
+        settle_unread_body(
+            &version,
+            expects_continue,
+            discarded,
+            declared_length,
+            unread,
+            &mut response,
+        );
+    }
+    guard.attribution.release_latency_probe();
+    if response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        guard.attribution.count_target_refusal(&state.metrics);
+    }
     guard.attribution.note_head_written();
-    capture_streamed_output(&state, endpoint, &response, &guard.attribution);
+    capture_streamed_output(&state, output_endpoint, &response, &guard.attribution);
     guard.attribution.sse_response_head(&response);
     guard.phase = GuardPhase::Body {
         owed: response.status().is_success()
@@ -817,7 +878,7 @@ async fn record_request_telemetry(
     if state.livez.is_shutting_down() {
         retire_connection(&version, &mut response);
     }
-    hold_until_body_done(response, drain, guard)
+    hold_until_body_done(response, in_flight, drain, guard)
 }
 
 /// Arm the structured output capture of a streamed model response (see
@@ -851,32 +912,34 @@ fn capture_streamed_output(
         cell.observe_responses_finish();
     }
     let snapshot = state.snapshot.load();
-    let exporters = snapshot.observability_exporters.entries();
+    let exporters = snapshot.observability_exporters.rows();
     if let Some(cap) = aisix_obs::content_capture_cap(exporters.iter().map(|e| &e.value)) {
         cell.capture_stream_output(aisix_obs::OutputCollector::new(wire, cap as usize));
     }
 }
 
-/// Move `drain` and the cancel guard into the response body, so the drain
-/// count stays raised until the body is fully written — or dropped, when
+/// Move the two counts and the cancel guard into the response body, so the
+/// counts stay raised until the body is fully written — or dropped, when
 /// the client hangs up — and so the guard can see whether the body was ever
 /// read (see `GuardPhase::Body`).
 fn hold_until_body_done(
     response: Response,
+    in_flight: InFlightGuard,
     drain: DrainGuard,
     guard: ClientCancelGuard,
 ) -> Response {
     let (parts, body) = response.into_parts();
     let body = axum::body::Body::new(TelemetryBody {
         inner: Some(body),
+        _in_flight: in_flight,
         _drain: drain,
         guard,
     });
     Response::from_parts(parts, body)
 }
 
-/// The response body with the request's two lifetime-scoped telemetry
-/// guards attached.
+/// The response body with the request's lifetime-scoped telemetry guards
+/// attached.
 ///
 /// It exists for the one thing a mapped body cannot observe: whether the
 /// body was ever POLLED. A streaming family emits its usage event from a
@@ -891,6 +954,7 @@ struct TelemetryBody {
     /// `None` only inside [`Drop`], which takes the body out to drop it
     /// inside the request's attribution scope.
     inner: Option<axum::body::Body>,
+    _in_flight: InFlightGuard,
     _drain: DrainGuard,
     guard: ClientCancelGuard,
 }
@@ -989,6 +1053,53 @@ impl axum::body::HttpBody for TelemetryBody {
 struct RequestBodyCounter {
     inner: axum::body::Body,
     cell: std::sync::Arc<attribution::RequestAttribution>,
+    begun: bool,
+    declared_length: Option<u64>,
+    received: u64,
+    /// Told when the caller goes away part-way through the body. hyper drops
+    /// the handler only for a caller that leaves later; here it fails the
+    /// read, or over HTTP/2 ends the body short of its declared length.
+    abandoned: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl RequestBodyCounter {
+    /// Whether `polled` says the caller is gone, and the middleware was there
+    /// to be told. A body read only to be discarded keeps its own verdict.
+    fn report_abandoned(
+        &mut self,
+        polled: &std::task::Poll<Option<Result<http_body::Frame<axum::body::Bytes>, axum::Error>>>,
+    ) -> bool {
+        let gone = match polled {
+            std::task::Poll::Ready(Some(Err(e))) => is_connection_loss(e),
+            std::task::Poll::Ready(None) => self
+                .declared_length
+                .is_some_and(|declared| self.received < declared),
+            _ => false,
+        };
+        gone && !self.cell.request_body_discarded()
+            && self.abandoned.take().is_some_and(|tx| tx.send(()).is_ok())
+    }
+}
+
+/// Whether reading a request body failed because the connection ended, as
+/// opposed to the caller having framed it wrongly.
+fn is_connection_loss(error: &axum::Error) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+    let mut source: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            );
+        }
+        source = e.source();
+    }
+    false
 }
 
 impl axum::body::HttpBody for RequestBodyCounter {
@@ -1000,10 +1111,15 @@ impl axum::body::HttpBody for RequestBodyCounter {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
+        this.begun = true;
         let polled = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
+        if this.report_abandoned(&polled) {
+            return std::task::Poll::Pending;
+        }
         match &polled {
             std::task::Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
+                    this.received += data.len() as u64;
                     this.cell.add_request_bytes(data.len() as u64);
                 }
                 if this.inner.is_end_stream() {
@@ -1026,18 +1142,54 @@ impl axum::body::HttpBody for RequestBodyCounter {
 }
 
 impl Drop for RequestBodyCounter {
-    /// hyper closes an HTTP/1.1 connection whose request body is dropped
-    /// unread, and a client still sending on it may take the failed write as
-    /// fatal and never read the answer. Where the refusal asked for it
-    /// ([`attribution::drain_unread_request_body`]), the rest is read and
-    /// discarded instead, in the bounds of [`drain_body`], and not counted:
-    /// the gateway holds none of it.
+    /// See [`settle_unread_body`].
     fn drop(&mut self) {
-        if self.cell.drains_unread_request_body()
-            && !axum::body::HttpBody::is_end_stream(&self.inner)
-        {
-            tokio::spawn(drain_body(std::mem::take(&mut self.inner)));
+        if !axum::body::HttpBody::is_end_stream(&self.inner) {
+            self.cell.leave_unread(attribution::UnreadRequestBody {
+                body: std::mem::take(&mut self.inner),
+                begun: self.begun,
+            });
         }
+    }
+}
+
+/// Deal with a request body the handler answered without reading to its
+/// end: a refused credential, an unknown path, an upload that stalled.
+///
+/// hyper closes an HTTP/1.1 connection whose request body is dropped
+/// unread, without having said so in the response. A proxy in front takes
+/// the connection for reusable and loses the next request it sends on it,
+/// and a client still sending may take the failed write as fatal and never
+/// read the answer. So what is left of the body is read and discarded behind
+/// the answer, in the bounds of [`drain_body`], which keeps the connection.
+/// It is not counted: the gateway holds none of it. Where the rest is known
+/// not to be read to its end, the response says `Connection: close`.
+///
+/// HTTP/2 needs none of this: a stream reset tells the client to stop
+/// sending.
+fn settle_unread_body(
+    version: &axum::http::Version,
+    expects_continue: bool,
+    already_drained: bool,
+    declared_length: Option<u64>,
+    unread: attribution::UnreadRequestBody,
+    response: &mut Response,
+) {
+    if *version >= axum::http::Version::HTTP_2 {
+        return;
+    }
+    let attribution::UnreadRequestBody { body, begun } = unread;
+    // Reading would invite a client that has not started to start.
+    let uninvited = expects_continue && !begun;
+    if uninvited
+        || already_drained
+        || response.status() == axum::http::StatusCode::REQUEST_TIMEOUT
+        || declared_length.is_some_and(|declared| declared >= DRAIN_CAP as u64)
+    {
+        retire_connection(version, response);
+    }
+    if !uninvited && !already_drained {
+        tokio::spawn(drain_body(body));
     }
 }
 
@@ -1191,6 +1343,7 @@ impl ClientCancelGuard {
         let latency = self.started.elapsed();
         let resolved = self.attribution.get();
         let cancel_ctx = self.attribution.take_cancel_context();
+        let passthrough = !cancel_ctx.route.passthrough_route.is_empty();
         // A response whose handler already wrote the request's terminal
         // event is complete; a caller that never reads it has not made it
         // any less complete. `cancel::emit` refuses to double the EVENT on
@@ -1198,7 +1351,9 @@ impl ClientCancelGuard {
         // and an open-ended body does not tell the two apart, because a
         // family may relay one while metering at its own tail, before the
         // bytes flow.
-        if matches!(phase, cancel::Phase::BeforeBody) && cancel_ctx.emitted_terminal {
+        // The same goes for one whose handler was still awaiting something
+        // after it.
+        if cancel_ctx.emitted_terminal {
             return;
         }
         // The head phase builds its OWN line, because the handler normally
@@ -1282,7 +1437,9 @@ impl ClientCancelGuard {
         // (#451), and its samples must land on the SAME label values the
         // request families use for the same target.
         let snap = self.state.snapshot.load();
-        let model = if resolved.requested_model.is_empty() {
+        let model = if passthrough {
+            std::borrow::Cow::Borrowed(passthrough_route::PASSTHROUGH_MODEL_LABEL)
+        } else if resolved.requested_model.is_empty() {
             std::borrow::Cow::Borrowed("unknown")
         } else {
             usage_attr::metric_model_label(&snap, &resolved.requested_model)
@@ -1294,7 +1451,11 @@ impl ClientCancelGuard {
             resolved_pk.labels()
         };
         self.state.metrics.record_client_cancelled(CancelledLabels {
-            endpoint: self.endpoint,
+            endpoint: if passthrough {
+                "/passthrough_route"
+            } else {
+                self.endpoint
+            },
             model: model.as_ref(),
             provider_key_id: pk.id(),
             provider_key_name: pk.name(),
@@ -1374,7 +1535,7 @@ async fn enforce_request_body_limit(
     // before route matching, so the raw path is unvalidated
     // caller-controlled text — the same reason the metric labels are
     // collapsed (#451).
-    let endpoint = normalize_endpoint_label(path);
+    let endpoint = request_endpoint_label(&request);
     let first = content_lengths.next();
     if content_lengths.next().is_some() {
         return reject::reject_before_dispatch(
@@ -1408,7 +1569,16 @@ async fn enforce_request_body_limit(
             // The refusal was decided before the body was read, so the line
             // reports no request size even though the drain reads it.
             attribution::note_request_body_discarded();
-            let drain = drain_body(request.into_body()).await;
+            // A client waiting for `100 Continue` has sent nothing yet, and
+            // reading is what would tell it to start.
+            let drain = if request.headers().contains_key(header::EXPECT) {
+                Drain {
+                    bytes: 0,
+                    outcome: DrainOutcome::Skipped,
+                }
+            } else {
+                drain_body(request.into_body()).await
+            };
             record_body_limit_rejection(
                 &state,
                 endpoint,
@@ -1432,10 +1602,42 @@ async fn enforce_request_body_limit(
             );
         }
     }
+    let method = request.method().clone();
+    let request_id = request_id_of(&request);
     let (mut parts, body) = request.into_parts();
+    let stall_timeout = state
+        .request_body_stall_timeout
+        .filter(|_| !axum::body::HttpBody::is_end_stream(&body));
+    let (body, stalled) = match stall_timeout {
+        Some(limit) => {
+            let (body, stalled) = request_body_stall::watched(body, limit);
+            (body, Some((limit, stalled)))
+        }
+        None => (body, None),
+    };
     let (body, account) = request_body_account::counted(body);
     parts.extensions.insert(account);
-    next.run(Request::from_parts(parts, body)).await
+    let handled = next.run(Request::from_parts(parts, body));
+    let Some((limit, stalled)) = stalled else {
+        return handled.await;
+    };
+    tokio::select! {
+        biased;
+        response = handled => response,
+        // Drops the handler, which is waiting for a body that is not coming.
+        () = stalled => reject::reject_before_dispatch(
+            &state,
+            method.as_str(),
+            endpoint,
+            &request_id,
+            None,
+            started,
+            envelope,
+            ProxyError::RequestBodyStalled {
+                timeout_secs: limit.as_secs(),
+            },
+        ),
+    }
 }
 
 /// The id `ensure_request_id` (the outermost layer) minted for this
@@ -1467,6 +1669,9 @@ enum DrainOutcome {
     Timeout,
     /// The caller's stream errored mid-drain: it went away on its own.
     ClientReadError,
+    /// The caller asked before sending (`Expect: 100-continue`), so there
+    /// was nothing to drain.
+    Skipped,
 }
 
 impl DrainOutcome {
@@ -1476,6 +1681,7 @@ impl DrainOutcome {
             DrainOutcome::CapReached => "cap_reached",
             DrainOutcome::Timeout => "timeout",
             DrainOutcome::ClientReadError => "client_read_error",
+            DrainOutcome::Skipped => "skipped",
         }
     }
 }
@@ -1487,6 +1693,8 @@ struct Drain {
 }
 
 const REJECTED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+const DRAIN_CAP: usize = 32 * 1024 * 1024;
 
 /// Read and discard the inbound body, bounded by both bytes and time.
 ///
@@ -1500,8 +1708,6 @@ const REJECTED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// indistinguishable from one caused anywhere else.
 async fn drain_body(body: axum::body::Body) -> Drain {
     use http_body_util::BodyExt;
-
-    const DRAIN_CAP: usize = 32 * 1024 * 1024;
 
     let mut drained = 0usize;
     // Bound the future to its own statement: holding it in the `match`
@@ -1561,7 +1767,10 @@ fn record_body_limit_rejection(
         .record_body_limit_rejection(endpoint, inbound_protocol, drain.outcome.as_str());
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    if drain.outcome == DrainOutcome::Completed {
+    if matches!(
+        drain.outcome,
+        DrainOutcome::Completed | DrainOutcome::Skipped
+    ) {
         tracing::info!(
             target: "aisix::body_limit",
             request_id,
@@ -1611,7 +1820,7 @@ fn warn_allowed(outcome: DrainOutcome) -> bool {
         DrainOutcome::CapReached => 0,
         DrainOutcome::Timeout => 1,
         DrainOutcome::ClientReadError => 2,
-        DrainOutcome::Completed => return false,
+        DrainOutcome::Completed | DrainOutcome::Skipped => return false,
     };
     let now = (PROCESS_START.elapsed().as_millis() as u64).max(1);
     let last = LAST_WARN_MS[slot].load(Ordering::Relaxed);
@@ -1766,7 +1975,6 @@ mod tests {
             expose_debug_headers: true,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }
@@ -1902,11 +2110,13 @@ mod tests {
         // idempotent: re-inserting the same id merely overwrites with
         // identical data, so retries under contention are safe.
         handle.rcu(|snap| {
-            let new_snap = snap.clone();
-            new_snap
-                .guardrails
-                .insert(ResourceEntry::new(gid.clone(), row.clone(), 1));
-            new_snap.guardrail_attachments.insert(ResourceEntry::new(
+            let mut new_snap = snap.clone();
+            Arc::make_mut(&mut new_snap.guardrails).insert(ResourceEntry::new(
+                gid.clone(),
+                row.clone(),
+                1,
+            ));
+            Arc::make_mut(&mut new_snap.guardrail_attachments).insert(ResourceEntry::new(
                 format!("att-{gid}"),
                 att.clone(),
                 1,
@@ -3008,7 +3218,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         };
         ProxyState::new(handle, hub, &cfg).without_cache()
@@ -8570,9 +8779,9 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
-    async fn routing_to_missing_target_returns_400() {
-        // Routing references a Model that isn't in the snapshot — this
-        // is a misconfiguration and should surface as a clean 400.
+    async fn routing_to_only_a_missing_target_is_a_configuration_error() {
+        // The group's only target isn't in the snapshot, which the caller
+        // can do nothing about.
         let hub = Arc::new(Hub::new());
         hub.register_specialized("openai", Arc::new(openai_test_bridge()));
 
@@ -8603,7 +8812,7 @@ data: [DONE]\n\n";
             .unwrap();
 
         let resp = run(app, req).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -10168,6 +10377,58 @@ data: [DONE]\n\n",
         assert_eq!(event.passthrough_route_name, "forwarded-openai");
         assert_eq!(event.requested_model, "", "this family names no model");
         assert_eq!(event.model_id, "");
+    }
+
+    /// The upstream's share of a cancelled relay ends with its body: what an
+    /// output guardrail took after that is not the upstream's.
+    #[tokio::test]
+    async fn a_relay_cancelled_during_its_output_guardrail_times_only_the_upstream() {
+        use aisix_obs::UsageSink;
+
+        let upstream = MockServer::builder().start().await;
+        Mock::given(path("/v1/things"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "hello"})),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(path("/moderations"))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)))
+            .mount(&upstream)
+            .await;
+        let snap = seed_snapshot("my-gpt4", &["my-gpt4"], &upstream.uri());
+        snap.passthrough_routes
+            .insert(host_matched_route_entry(&upstream.uri()));
+        let row: aisix_core::Guardrail = serde_json::from_value(serde_json::json!({
+            "name": "slow-output-check",
+            "enabled": true,
+            "kind": "openai_moderation",
+            "hook_point": "output",
+            "endpoint": upstream.uri(),
+            "api_key": "k",
+        }))
+        .unwrap();
+        seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-slow-output", row, 1));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let state = build_state(snap, Arc::new(Hub::new())).with_usage_sink(UsageSink::new(tx));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/things")
+            .header("host", "api.openai.example")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        cancel_in_flight(build_router(state), req).await;
+
+        let event = next_event(&mut rx).await;
+        assert_eq!(event.status_code, CLIENT_CLOSED_REQUEST);
+        assert!(
+            (1..300).contains(&event.upstream_latency_ms),
+            "{} ms",
+            event.upstream_latency_ms
+        );
     }
 
     /// Build a guard in its body phase, as the middleware leaves one when a
@@ -14598,5 +14859,318 @@ event: message_stop\ndata: {}\n\n",
                 um_assert_event_keeps_upstream_shape(&event, upstream, &label);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_refresh_blocks_late_semantic_backfill_and_skips_embed_while_preserving_other_policy(
+    ) {
+        use aisix_cache::{
+            Cache, CacheError, CacheKey, MemoryCache, MemorySemanticCache, SemanticCacheStore,
+            SemanticHit,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct PausingSemanticStore {
+            inner: Arc<MemorySemanticCache>,
+            pause_next_hit: AtomicBool,
+            hit_paused: Notify,
+            resume_hit: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl SemanticCacheStore for PausingSemanticStore {
+            async fn lookup(
+                &self,
+                policy_id: &str,
+                generation: u32,
+                scope_fp: &str,
+                embedding: &[f32],
+                threshold: f32,
+            ) -> Result<Option<SemanticHit>, CacheError> {
+                let hit = self
+                    .inner
+                    .lookup(policy_id, generation, scope_fp, embedding, threshold)
+                    .await?;
+                if hit.is_some() && self.pause_next_hit.swap(false, Ordering::SeqCst) {
+                    self.hit_paused.notify_one();
+                    self.resume_hit.notified().await;
+                }
+                Ok(hit)
+            }
+
+            async fn store(
+                &self,
+                policy_id: &str,
+                generation: u32,
+                scope_fp: &str,
+                exact_key: &str,
+                embedding: Vec<f32>,
+                response: aisix_gateway::ChatResponse,
+                ttl: std::time::Duration,
+                max_entries: u32,
+            ) -> Result<(), CacheError> {
+                self.inner
+                    .store(
+                        policy_id,
+                        generation,
+                        scope_fp,
+                        exact_key,
+                        embedding,
+                        response,
+                        ttl,
+                        max_entries,
+                    )
+                    .await
+            }
+
+            fn accepts_entry(
+                &self,
+                scope_fp: &str,
+                exact_key: &str,
+                response: &aisix_gateway::ChatResponse,
+                max_entries: u32,
+            ) -> bool {
+                self.inner
+                    .accepts_entry(scope_fp, exact_key, response, max_entries)
+            }
+
+            async fn invalidate_exact(
+                &self,
+                policy_id: &str,
+                generation: u32,
+                scope_fp: &str,
+                exact_key: &str,
+            ) -> Result<(), CacheError> {
+                self.inner
+                    .invalidate_exact(policy_id, generation, scope_fp, exact_key)
+                    .await
+            }
+
+            fn local_entry_count(&self) -> Option<u64> {
+                self.inner.local_entry_count()
+            }
+        }
+
+        let upstream = MockServer::builder().start().await;
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let embed_counter = Arc::clone(&embed_calls);
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(move |_req: &wiremock::Request| {
+                embed_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "object": "list",
+                    "model": "text-embedding-3-small",
+                    "data": [{ "object": "embedding", "index": 0, "embedding": [1.0, 0.0] }],
+                    "usage": { "prompt_tokens": 2, "total_tokens": 2 }
+                }))
+            })
+            .mount(&upstream)
+            .await;
+
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let chat_counter = Arc::clone(&chat_calls);
+        let oversize_text = "x".repeat(4 * 1024 * 1024 + 65_536);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = chat_counter.fetch_add(1, Ordering::SeqCst);
+                let content = match n {
+                    0 => "v1".to_string(),
+                    1 => "other-v1".to_string(),
+                    2 => oversize_text.clone(),
+                    _ => "v3".to_string(),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": format!("cmpl-{n}"),
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5 }
+                }))
+            })
+            .mount(&upstream)
+            .await;
+
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("openai", Arc::new(openai_test_bridge()));
+
+        let snap = new_snap(&upstream.uri());
+        snap.models.insert(model_entry("my-gpt4"));
+        let other_model: Model = serde_json::from_str(&format!(
+            r#"{{
+                "display_name": "other-gpt4",
+                "provider": "openai",
+                "model_name": "gpt-4o",
+                "provider_key_id": "{PK_ID}"
+            }}"#
+        ))
+        .unwrap();
+        snap.models
+            .insert(ResourceEntry::new("model-id-2", other_model, 1));
+        let embed_model: Model = serde_json::from_str(&format!(
+            r#"{{
+                "display_name": "embed-cache",
+                "provider": "openai",
+                "model_name": "text-embedding-3-small",
+                "provider_key_id": "{PK_ID}",
+                "embedding": {{ "dimensions": 2 }}
+            }}"#
+        ))
+        .unwrap();
+        snap.models
+            .insert(ResourceEntry::new("embed-id-1", embed_model, 1));
+        snap.apikeys
+            .insert(apikey_entry("sk-caller", &["my-gpt4", "other-gpt4"]));
+
+        let pol_main: aisix_core::models::CachePolicy = serde_json::from_str(
+            r#"{
+                "name": "sem-main",
+                "backend": "memory",
+                "applies_to": "model:my-gpt4",
+                "ttl_seconds": 300,
+                "semantic": { "embedding_model": "embed-cache", "threshold": 0.85 }
+            }"#,
+        )
+        .unwrap();
+        snap.cache_policies
+            .insert(ResourceEntry::new("pol-main", pol_main, 1));
+        let pol_other: aisix_core::models::CachePolicy = serde_json::from_str(
+            r#"{
+                "name": "sem-other",
+                "backend": "memory",
+                "applies_to": "model:other-gpt4",
+                "ttl_seconds": 300,
+                "semantic": { "embedding_model": "embed-cache", "threshold": 0.85 }
+            }"#,
+        )
+        .unwrap();
+        snap.cache_policies
+            .insert(ResourceEntry::new("pol-other", pol_other, 1));
+
+        let memory = Arc::new(MemoryCache::with_defaults());
+        let sem_inner = Arc::new(MemorySemanticCache::new());
+        let pausing_sem = Arc::new(PausingSemanticStore {
+            inner: Arc::clone(&sem_inner),
+            pause_next_hit: AtomicBool::new(false),
+            hit_paused: Notify::new(),
+            resume_hit: Notify::new(),
+        });
+
+        let mut state = build_state_with_cache(snap, hub);
+        state.expose_debug_headers = true;
+        state.cache = Some(CacheBackends::with_stores(
+            memory.clone(),
+            pausing_sem.clone(),
+            None,
+        ));
+
+        let make_req = |model: &str, prompt: &str, no_cache: bool| {
+            let body = serde_json::json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": prompt }]
+            });
+            let mut b = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer sk-caller")
+                .header("content-type", "application/json");
+            if no_cache {
+                b = b.header("cache-control", "no-cache");
+            }
+            b.body(Body::from(body.to_string())).unwrap()
+        };
+
+        // 1. Seed `v1` in main policy (L1 + L2) and `other-v1` in sibling policy.
+        let r0 = run(
+            build_router(state.clone()),
+            make_req("my-gpt4", "hi", false),
+        )
+        .await;
+        assert_eq!(r0.status(), StatusCode::OK);
+        assert_eq!(r0.headers().get("x-aisix-cache").unwrap(), "miss");
+
+        let r_other = run(
+            build_router(state.clone()),
+            make_req("other-gpt4", "hello other", false),
+        )
+        .await;
+        assert_eq!(r_other.status(), StatusCode::OK);
+        assert_eq!(r_other.headers().get("x-aisix-cache").unwrap(), "miss");
+
+        // 2. Evict L1 for `"hi"` (leaving L2 holding `"v1"`), arm the L2 hit
+        //    barrier, and launch Request B so it reads `"v1"` from L2 and
+        //    pauses immediately before attempting its L1 backfill.
+        let req_fmt: aisix_gateway::ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "my-gpt4",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap();
+        let exact_key = CacheKey::from_request(&req_fmt)
+            .with_scope("pol-main", 0, Some("key-id-1"))
+            .fingerprint();
+        memory.invalidate(&exact_key).await.unwrap();
+        assert!(memory.get(&exact_key).await.unwrap().is_none());
+
+        pausing_sem.pause_next_hit.store(true, Ordering::SeqCst);
+        let paused_waiter = pausing_sem.hit_paused.notified();
+        let state_b = state.clone();
+        let req_b = tokio::spawn(async move {
+            run(build_router(state_b), make_req("my-gpt4", "hi", false)).await
+        });
+        paused_waiter.await;
+        let embeds_before_refresh = embed_calls.load(Ordering::SeqCst);
+
+        // 3. While Request B holds stale `"v1"` from L2 prior to backfill,
+        //    Request A executes an oversized (> 4 MiB) `no-cache` refresh.
+        let r_refresh = run(build_router(state.clone()), make_req("my-gpt4", "hi", true)).await;
+        assert_eq!(r_refresh.status(), StatusCode::OK);
+        assert_eq!(r_refresh.headers().get("x-aisix-cache").unwrap(), "bypass");
+        assert_eq!(
+            embed_calls.load(Ordering::SeqCst),
+            embeds_before_refresh,
+            "oversized no-cache refresh must invalidate L2 without paying an embedding call"
+        );
+
+        // 4. Release Request B: its stale L2->L1 backfill must be rejected by
+        //    the write-epoch coordinator so L1 remains empty.
+        pausing_sem.resume_hit.notify_one();
+        let rb = req_b.await.unwrap();
+        assert_eq!(rb.status(), StatusCode::OK);
+        assert!(
+            memory.get(&exact_key).await.unwrap().is_none(),
+            "late L2->L1 backfill must not resurrect stale v1 after oversized refresh"
+        );
+
+        // 5. Follow-up request on `"hi"` must MISS both L1 and L2 (fetching `v3`),
+        //    while sibling policy `"other-gpt4"` remains warm (`hit` / `exact`).
+        let r_after = run(
+            build_router(state.clone()),
+            make_req("my-gpt4", "hi", false),
+        )
+        .await;
+        assert_eq!(r_after.status(), StatusCode::OK);
+        assert_eq!(r_after.headers().get("x-aisix-cache").unwrap(), "miss");
+        let after_bytes = axum::body::to_bytes(r_after.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let after_json: serde_json::Value = serde_json::from_slice(&after_bytes).unwrap();
+        assert_eq!(after_json["choices"][0]["message"]["content"], "v3");
+
+        let r_other_hit = run(
+            build_router(state),
+            make_req("other-gpt4", "hello other", false),
+        )
+        .await;
+        assert_eq!(r_other_hit.status(), StatusCode::OK);
+        assert_eq!(r_other_hit.headers().get("x-aisix-cache").unwrap(), "hit");
+        assert_eq!(
+            r_other_hit.headers().get("x-aisix-cache-layer").unwrap(),
+            "exact"
+        );
     }
 }

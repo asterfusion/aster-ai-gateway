@@ -430,11 +430,11 @@ impl Default for PkLabels<'_> {
 pub(crate) fn live_exporters(
     state: &ProxyState,
     snap: &AisixSnapshot,
-) -> Vec<Arc<ResourceEntry<aisix_core::ObservabilityExporter>>> {
+) -> aisix_core::Rows<aisix_core::ObservabilityExporter> {
     if snap.observability_exporters.is_empty() {
-        return Vec::new();
+        return aisix_core::Rows::default();
     }
-    state.snapshot.load().observability_exporters.entries()
+    state.snapshot.load().observability_exporters.rows()
 }
 
 /// Total token cost of a request as committed against TPM/TPD rate limits
@@ -666,12 +666,38 @@ pub(crate) fn apply_jwt_identity(
 /// The content cap the snapshot's enabled exporters ask for, `None` when none
 /// of them runs at `content_mode: full`.
 pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
-    aisix_obs::content_capture_cap(
-        snap.observability_exporters
-            .entries()
-            .iter()
-            .map(|e| &e.value),
-    )
+    aisix_obs::content_capture_cap(snap.observability_exporters.rows().iter().map(|e| &e.value))
+}
+
+/// The request side of a content capture, held while the upstream answers.
+/// Cut to the cap at once: a request body can be far larger than what is
+/// exported of it.
+#[derive(Clone)]
+pub(crate) struct CapturedRequest {
+    content: aisix_obs::CapturedContent,
+    pub(crate) cap: usize,
+}
+
+impl CapturedRequest {
+    /// `prompt` runs only under a full-content export.
+    pub(crate) fn new(content_cap: Option<u32>, prompt: impl FnOnce() -> String) -> Option<Self> {
+        let cap = content_cap? as usize;
+        Some(Self {
+            content: aisix_obs::CapturedContent::new(&prompt(), "", cap),
+            cap,
+        })
+    }
+
+    /// The capture once `response` is known.
+    pub(crate) fn answered(self, response: &str) -> aisix_obs::CapturedContent {
+        self.content.with_response(response, self.cap)
+    }
+
+    /// Hold this request for the failure rows, as [`note_failure_request`]
+    /// does.
+    pub(crate) fn note_for_failure(&self) {
+        crate::attribution::note_failure_request(self.content.clone());
+    }
 }
 
 /// Hold the request body every failure row of this request reports, in the
@@ -679,12 +705,31 @@ pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
 /// under a full-content export. Call again once a guardrail has masked the
 /// request: the latest note is the one reported.
 pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -> String) {
-    if let Some(cap) = content_cap(snap) {
-        crate::attribution::note_failure_request(aisix_obs::CapturedContent::new(
-            &prompt(),
-            "",
-            cap as usize,
-        ));
+    if let Some(request) = CapturedRequest::new(content_cap(snap), prompt) {
+        request.note_for_failure();
+    }
+}
+
+/// Mask a request refused because no guardrail could parse it, before its
+/// failure rows report it: every string of the body, since where its text
+/// sits is what could not be told.
+pub(crate) fn mask_unparsed_request(
+    chain: &aisix_guardrails::GuardrailChain,
+    body: &mut serde_json::Value,
+) {
+    let chain = chain.without_audit();
+    for (_, value) in body
+        .as_object_mut()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| *name != "model")
+    {
+        crate::redact::redact_value_strings(
+            &chain,
+            crate::redact::Direction::Input,
+            value,
+            &mut crate::redact::RedactionCounts::new(),
+        );
     }
 }
 
@@ -791,7 +836,7 @@ fn failure_row_content(
         // A failed stream may have delivered parts without a finish reason.
         let delivered = row
             .output
-            .as_ref()
+            .as_deref()
             .and_then(aisix_obs::OutputCapture::parts_json)
             .map(|parts| serde_json::Value::Array(parts).to_string());
         let response = delivered
@@ -901,7 +946,18 @@ pub(crate) fn emit_error_usage_event(
     // the field answerable only for the requests that succeeded.
     bypass: String,
 ) {
-    let event = build_error_usage_event(
+    // The failed request's own attribution, off the same cell
+    // `request_metrics::LastTarget` reads — so the usage-event counters and
+    // the request counters agree on which key a failure belongs to
+    // (AISIX-Cloud#1317 / #1325).
+    let attributed = crate::attribution::current().unwrap_or_default();
+    // Some surfaces read the caller's `model` only inside dispatch.
+    let requested_model = if requested_model.is_empty() && error.model.is_none() {
+        attributed.requested_model.as_str()
+    } else {
+        requested_model
+    };
+    let mut event = build_error_usage_event(
         inbound_protocol,
         request_id,
         requested_model,
@@ -916,13 +972,9 @@ pub(crate) fn emit_error_usage_event(
         scores,
         bypass,
     );
-    // The failed request's own attribution, off the same cell
-    // `request_metrics::LastTarget` reads — so the usage-event counters and
-    // the request counters agree on which key a failure belongs to
-    // (AISIX-Cloud#1317 / #1325).
-    let attributed = crate::attribution::current().unwrap_or_default();
     let pk = ResolvedPk::resolve(snap, &attributed.provider_key_id)
         .with_egress_protocol(attributed.upstream_protocol);
+    apply_pk_telemetry(&mut event, &pk);
     let model = usage_event_model_label(snap, requested_model);
     emit_prepared_usage_event(
         state,
@@ -969,13 +1021,14 @@ impl EventError {
 /// rerank, images, audio and video submits.
 ///
 /// Every event names the target it actually hit (`model_id`, ProviderKey,
-/// `attempt_*`) and carries no tokens and no cost: a failed attempt bills
-/// nothing, exactly as on chat. The winner, if any, is the handler's own
-/// event. When there is none, pass `terminal_last` and the LAST failed
-/// attempt in `attempts` becomes the request's terminal event — the one carrying the
-/// request-scoped guardrail attribution (`guardrail_blocked`, the enforced
-/// and monitor hits, mask counts, scores), read off `audit`, which the
-/// superseded attempts never repeat. No-op when nothing failed.
+/// `attempt_*`) and carries no tokens of its own: [`emit_usage`] adds what
+/// the upstream had reported before the attempt failed. The winner, if any,
+/// is the handler's own event. When there is none, pass `terminal_last` and
+/// the LAST failed attempt in `attempts` becomes the request's terminal event
+/// — the one carrying the request-scoped guardrail attribution
+/// (`guardrail_blocked`, the enforced and monitor hits, mask counts, scores),
+/// read off `audit`, which the superseded attempts never repeat. No-op when
+/// nothing failed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_failed_attempts(
     state: &ProxyState,
@@ -1504,6 +1557,16 @@ pub(crate) fn emit_usage(
     } else {
         None
     };
+    if is_failure_row(&event) && event.prompt_tokens == 0 {
+        event.prompt_tokens = response.billed_prompt_tokens;
+        if let Some(usage) = response.started_usage.take() {
+            crate::token_estimate::CancelledUsage {
+                usage,
+                ..Default::default()
+            }
+            .apply(&mut event);
+        }
+    }
     if response.caller_credential {
         event.provider_key_id.clear();
     }
@@ -1531,6 +1594,17 @@ pub(crate) fn emit_usage(
         event.upstream_ttft_ms = 0;
     }
     stamp_resource_tags(state, snap, &mut event);
+    // A failure's caller waited until now, for whatever refused or ended the
+    // request. One that left (`499`) was answered nothing.
+    if terminal
+        && event.downstream_latency_ms == 0
+        && event.status_code != 499
+        && is_failure_row(&event)
+    {
+        event.downstream_latency_ms = crate::attribution::request_elapsed()
+            .map(crate::attempt::measured_ms)
+            .unwrap_or_default();
+    }
     // The request's access-log line, for the families that deferred it to
     // their stream (AISIX-Cloud#1571). Here, and after the stamping above,
     // so the line and the event cannot disagree about the outcome: one
@@ -1555,6 +1629,11 @@ pub(crate) fn emit_usage(
     // and the row cannot disagree — and only when that attempt reached an
     // upstream at all.
     if terminal && dispatched {
+        crate::attribution::record_image_tool_usage(
+            attribution.provider_key_id,
+            response.caller_credential,
+            &event.resource_tags.provider_key,
+        );
         crate::attribution::note_terminal_upstream(std::time::Duration::from_millis(u64::from(
             event.upstream_latency_ms,
         )));
@@ -1582,6 +1661,7 @@ pub(crate) fn emit_usage(
             event.attempt_index,
             event.upstream_latency_ms,
             dispatched,
+            crate::attribution::response_over(),
         )
     });
     // Tell the request's own cell that an event has gone out, so a cancel
@@ -1594,16 +1674,23 @@ pub(crate) fn emit_usage(
     if state.usage_sink.is_enabled() {
         event.usage_request = Some(crate::attribution::usage_request());
     }
+    let exporters = live_exporters(state, snap);
+    if exporters.is_empty() && !(terminal && crate::attribution::has_internal_calls()) {
+        // The sink is the event's only reader.
+        state.usage_sink.try_emit(surface.handler, event, labels);
+        return;
+    }
     state
         .usage_sink
         .try_emit(surface.handler, event.clone(), labels);
-    let exporters = live_exporters(state, snap);
     if exporters.is_empty() {
         if terminal {
             emit_internal_calls(state, snap, surface, &event, trace, false);
         }
         return;
     }
+    // Shared by the records of every exporter.
+    let event = Arc::new(event);
     // A streamed response's parts were read off the frames the caller got;
     // they belong to the event that ends the request.
     let streamed;
@@ -1664,7 +1751,7 @@ pub(crate) fn emit_usage(
             let children = emit_internal_calls(state, snap, surface, &event, trace, true);
             let fan_out = state.otlp_fan_out.clone();
             let live = state.snapshot.clone();
-            let exported = event.clone();
+            let exported = Arc::clone(&event);
             let exported_content = content.cloned();
             sse_request.deliver_at_end(Box::new(move |request, downstream| {
                 let diagnostics = request.export(
@@ -1673,14 +1760,14 @@ pub(crate) fn emit_usage(
                     exported.guardrail_blocked,
                     protected,
                 );
-                let exporters = live.load().observability_exporters.entries();
+                let exporters = live.load().observability_exporters.rows();
                 fan_out.fan_out_with_sse(
                     &exported,
                     exported_content.as_ref(),
                     emission.as_ref(),
                     facts.as_ref(),
                     diagnostics.as_ref(),
-                    exporters.iter().map(|e| &e.value),
+                    exporters.iter().map(Arc::as_ref),
                 );
                 for child in children {
                     child.deliver(&fan_out, &exporters);
@@ -1700,7 +1787,7 @@ pub(crate) fn emit_usage(
                 emission.as_ref(),
                 facts.as_ref(),
                 diagnostics.as_ref(),
-                exporters.iter().map(|e| &e.value),
+                exporters.iter().map(Arc::as_ref),
             );
         }
     } else {
@@ -1709,7 +1796,7 @@ pub(crate) fn emit_usage(
             content,
             emission.as_ref(),
             facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(Arc::as_ref),
         );
     }
     // The gateway's own model calls for this request go out after its one
@@ -1758,7 +1845,7 @@ pub(crate) fn stamp_client_disconnect(status: u16, class: &mut String, message: 
 }
 
 struct InternalCallExport {
-    event: UsageEvent,
+    event: Arc<UsageEvent>,
     emission: Option<aisix_obs::trace::TraceEmission>,
     facts: Option<Arc<aisix_obs::SpanFacts>>,
 }
@@ -1774,7 +1861,7 @@ impl InternalCallExport {
             None,
             self.emission.as_ref(),
             self.facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(Arc::as_ref),
         );
     }
 }
@@ -1850,7 +1937,7 @@ fn emit_internal_calls(
                 })
             });
         let export = InternalCallExport {
-            event,
+            event: Arc::new(event),
             emission,
             facts,
         };
@@ -1906,6 +1993,7 @@ fn internal_call_event(
         prompt_tokens: call.prompt_tokens,
         completion_tokens: call.completion_tokens,
         total_tokens: call.total_tokens,
+        modality_tokens: call.modality,
         usage_estimated: call.usage_estimated,
         upstream_latency_ms: call.latency_ms,
         status_code: call.status_code,
@@ -1960,7 +2048,7 @@ mod tests {
             let captured = capture_rejected_request_body(body, export_cap, body_limit)
                 .await
                 .unwrap();
-            assert_eq!(captured.prompt, "abcd");
+            assert_eq!(&*captured.prompt, "abcd");
             assert!(captured.prompt_truncated);
             assert!(captured.truncated);
         }
@@ -1971,7 +2059,7 @@ mod tests {
         let complete = capture_rejected_request_body(Body::from("abcd"), 4, 8)
             .await
             .unwrap();
-        assert_eq!(complete.prompt, "abcd");
+        assert_eq!(&*complete.prompt, "abcd");
         assert!(!complete.prompt_truncated);
         assert!(!complete.truncated);
 
@@ -1981,7 +2069,7 @@ mod tests {
         ];
         let body = Body::from_stream(futures::stream::iter(frames));
         let partial = capture_rejected_request_body(body, 4, 8).await.unwrap();
-        assert_eq!(partial.prompt, "ab");
+        assert_eq!(&*partial.prompt, "ab");
         assert!(partial.prompt_truncated);
         assert!(partial.truncated);
         assert!(capture_rejected_request_body(Body::empty(), 4, 8)
@@ -2003,7 +2091,7 @@ mod tests {
         .await
         .expect("capture ends within its read deadline")
         .expect("capture keeps the bytes it has read");
-        assert_eq!(captured.prompt, "ab");
+        assert_eq!(&*captured.prompt, "ab");
         assert!(captured.prompt_truncated);
         assert!(captured.truncated);
     }
@@ -2027,7 +2115,6 @@ mod tests {
                 expose_debug_headers: false,
                 tls: None,
                 listeners: Vec::new(),
-                thread_per_core: None,
                 workers: None,
             },
         )
@@ -2088,7 +2175,6 @@ mod tests {
                 expose_debug_headers: false,
                 tls: None,
                 listeners: Vec::new(),
-                thread_per_core: None,
                 workers: None,
             },
         )
@@ -2215,7 +2301,7 @@ mod tests {
         .unwrap();
         table.insert(ResourceEntry::new("m-star", wildcard, 1));
         let snap = AisixSnapshot {
-            models: table,
+            models: table.into(),
             ..Default::default()
         };
         // Exact configured name labels as itself (the wildcard row's own

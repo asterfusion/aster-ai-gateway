@@ -8,7 +8,7 @@
 //! it here adds drift risk without adding signal.
 //!
 //! Resource shapes (`Model`, `ApiKey`, `ProviderKey`, `Guardrail`,
-//! `CachePolicy`, `ObservabilityExporter`, `RateLimit`, `Routing`) are
+//! `CachePolicy`, `ObservabilityExporter`) are
 //! NOT inlined in the constant below — they live in
 //! `<workspace-root>/schemas/resources/<name>.schema.json`, generated
 //! from the `schemars::JsonSchema` derives on the
@@ -24,6 +24,7 @@
 
 use std::sync::OnceLock;
 
+use aisix_core::version::BUILD_VERSION;
 use axum::http::header;
 use axum::response::{Html, IntoResponse, Response};
 use serde_json::{json, Map, Value};
@@ -925,7 +926,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Provider Keys"
         ],
-        "description": "List all configured provider key resources. `api_key` is masked as `***` unless the stored value is a `${VAR}` reference."
+        "description": "List all configured provider key resources. `api_key` is masked as `***` unless the stored value is a `${VAR}` or `$secret://` reference."
       },
       "post": {
         "summary": "Create Provider Key",
@@ -1066,7 +1067,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Provider Keys"
         ],
-        "description": "Get a provider key by ID. `api_key` is masked as `***` unless the stored value is a `${VAR}` reference."
+        "description": "Get a provider key by ID. `api_key` is masked as `***` unless the stored value is a `${VAR}` or `$secret://` reference."
       },
       "put": {
         "summary": "Replace Provider Key",
@@ -1570,7 +1571,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Guardrails"
         ],
-        "description": "List all configured guardrail resources. Credential fields are redacted as `***` unless stored as a single `${VAR}` reference."
+        "description": "List all configured guardrail resources. Credential fields are redacted as `***` unless stored as a single `${VAR}` or `$secret://` reference."
       },
       "post": {
         "summary": "Create Guardrail",
@@ -1703,7 +1704,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Guardrails"
         ],
-        "description": "Get a guardrail resource by ID with an `ETag` header. Credential fields are redacted as `***` unless stored as a single `${VAR}` reference."
+        "description": "Get a guardrail resource by ID with an `ETag` header. Credential fields are redacted as `***` unless stored as a single `${VAR}` or `$secret://` reference."
       },
       "put": {
         "summary": "Replace Guardrail",
@@ -3568,7 +3569,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           },
           "kind": {
             "$ref": "#/components/schemas/ModelKind",
-            "description": "Whether the entry describes a direct upstream model or a routing model."
+            "description": "Whether the entry describes a direct upstream model or a virtual model that dispatches to others."
           },
           "status": {
             "$ref": "#/components/schemas/RuntimeStatus",
@@ -3601,9 +3602,11 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "type": "string",
         "enum": [
           "direct",
-          "routing"
+          "routing",
+          "ensemble",
+          "semantic"
         ],
-        "description": "Model resource kind. `direct` models dispatch to one upstream target. `routing` models select from configured routing targets.",
+        "description": "Model resource kind. `direct` models dispatch to one upstream target. `routing` models select from configured routing targets. `ensemble` models combine the answers of several models. `semantic` models pick a target by the meaning of the request.",
         "example": "direct"
       },
       "RuntimeStatus": {
@@ -3614,7 +3617,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           "cooldown",
           "not_applicable"
         ],
-        "description": "`healthy` indicates that the model can receive traffic. `unhealthy` indicates that recent background checks failed and routing should avoid the model. `cooldown` indicates that recent request-path failures temporarily exclude the model until `cooldown_until`. `not_applicable` is used for routing models because runtime checks apply to their direct targets.",
+        "description": "`healthy` indicates that the model can receive traffic. `unhealthy` indicates that recent background checks failed and routing should avoid the model. `cooldown` indicates that recent request-path failures temporarily exclude the model until `cooldown_until`. `not_applicable` is used for `routing`, `ensemble`, and `semantic` models because runtime checks apply to their direct targets.",
         "example": "healthy"
       },
       "SystemTime": {
@@ -3958,7 +3961,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           },
           "value": {
             "$ref": "#/components/schemas/Guardrail",
-            "description": "Stored guardrail configuration with credential fields redacted as `***` unless stored as a single `${VAR}` reference."
+            "description": "Stored guardrail configuration with credential fields redacted as `***` unless stored as a single `${VAR}` or `$secret://` reference."
           },
           "revision": {
             "type": "integer",
@@ -4107,7 +4110,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
               "degraded",
               "unhealthy"
             ],
-            "description": "Aggregate health summary derived from per-model health and config freshness. `ok` = all models healthy and config fresh; `degraded` = at least one model degraded or the config watch is stale/not yet applied; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail.",
+            "description": "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, no configuration applied yet, or the configuration source not answering; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail.",
             "example": "ok"
           },
           "models": {
@@ -4336,7 +4339,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
             "$ref": "#/components/schemas/ProviderKey"
           }
         ],
-        "description": "Provider key as returned by GET: `api_key` is `***` unless it is a `${VAR}` reference."
+        "description": "Provider key as returned by GET: `api_key` is `***` unless it is a `${VAR}` or `$secret://` reference."
       }
     }
   },
@@ -4468,14 +4471,6 @@ const RESOURCE_SCHEMAS: &[(&str, &str)] = &[
         include_str!("../../../schemas/resources/observability_exporter.schema.json"),
     ),
     (
-        "RateLimit",
-        include_str!("../../../schemas/resources/rate_limit.schema.json"),
-    ),
-    (
-        "Routing",
-        include_str!("../../../schemas/resources/routing.schema.json"),
-    ),
-    (
         "Team",
         include_str!("../../../schemas/resources/team.schema.json"),
     ),
@@ -4483,6 +4478,21 @@ const RESOURCE_SCHEMAS: &[(&str, &str)] = &[
         "RateLimitPolicy",
         include_str!("../../../schemas/resources/rate_limit_policy.schema.json"),
     ),
+];
+
+/// `PublicApiKey` fields documented exactly as on `ApiKey`; the others are
+/// spelled out in [`OPENAPI_JSON_BASE`].
+const API_KEY_FIELDS_SHOWN_AS_STORED: &[&str] = &[
+    "allowed_routes",
+    "display_name",
+    "jwt_provider",
+    "jwt_subject",
+    "mcp_rate_limits",
+    "mcp_rate_limits_by_id",
+    "tags",
+    "team_id",
+    "user_id",
+    "user_name",
 ];
 
 /// Build the merged OpenAPI document on first call and cache for the
@@ -4504,12 +4514,11 @@ pub(crate) fn merged_openapi() -> &'static str {
                 .unwrap_or_else(|e| panic!("schema {name} must parse: {e}"));
 
             // Hoist `definitions/*` to top-level `components.schemas/*`.
-            // The first definition wins — `Routing` appears both as a
-            // standalone resource and nested in `Model`; they are
-            // produced from the same Rust type so the content is
-            // identical, but we still guard against double-write.
+            // The first definition wins, which for `RateLimit` and
+            // `Routing` is the one `Model` carries: it refuses the `null`
+            // a stored model with such a value is refused for.
             if let Some(obj) = schema.as_object_mut() {
-                if let Some(Value::Object(defs)) = obj.remove("definitions") {
+                if let Some(Value::Object(defs)) = obj.shift_remove("definitions") {
                     for (def_name, def_value) in defs {
                         let target = &mut doc["components"]["schemas"][&def_name];
                         if target.is_null() {
@@ -4522,12 +4531,20 @@ pub(crate) fn merged_openapi() -> &'static str {
             // Strip JSON Schema meta-fields that do not belong on an
             // inline OpenAPI 3.1 component schema.
             if let Some(obj) = schema.as_object_mut() {
-                obj.remove("$schema");
-                obj.remove("title");
+                obj.shift_remove("$schema");
+                obj.shift_remove("title");
             }
 
             doc["components"]["schemas"][*name] = schema;
         }
+
+        for name in API_KEY_FIELDS_SHOWN_AS_STORED {
+            let field = doc["components"]["schemas"]["ApiKey"]["properties"][name].clone();
+            assert!(!field.is_null(), "ApiKey has no field {name}");
+            doc["components"]["schemas"]["PublicApiKey"]["properties"][name] = field;
+        }
+
+        doc["info"]["version"] = BUILD_VERSION.as_str().into();
 
         // Rewrite `$ref: #/definitions/X` → `$ref: #/components/schemas/X`
         // everywhere in the merged doc (covers both the top-level
@@ -4541,6 +4558,8 @@ pub(crate) fn merged_openapi() -> &'static str {
         add_schema_examples(&mut doc);
         wrap_ref_siblings_for_redoc(&mut doc);
 
+        // Keep the published document comparable across releases.
+        doc.sort_all_objects();
         serde_json::to_string(&doc).expect("merged OpenAPI must serialise")
     })
 }
@@ -4564,7 +4583,7 @@ fn add_schema_examples(doc: &mut Value) {
         "revision": 1
     });
     if let Some(obj) = doc["components"]["schemas"]["McpServerEntry"].as_object_mut() {
-        obj.remove("example");
+        obj.shift_remove("example");
     }
 }
 
@@ -4896,7 +4915,7 @@ fn add_schema_defaults(doc: &mut Value) {
         ),
         (
             "/components/schemas/CooldownConfig/properties/trigger_statuses",
-            serde_json::json!([401, 408, 429, 500, 502, 503, 504]),
+            serde_json::json!([401, 408, 429, 500, 502, 503, 504, 529]),
         ),
         (
             "/components/schemas/RequestOverrides/properties/param_renames",
@@ -4932,7 +4951,7 @@ fn wrap_ref_siblings_for_redoc(v: &mut Value) {
                 wrap_ref_siblings_for_redoc(child);
             }
 
-            if let Some(ref_value) = map.remove("$ref") {
+            if let Some(ref_value) = map.shift_remove("$ref") {
                 if map.is_empty() {
                     map.insert("$ref".to_string(), ref_value);
                 } else {
@@ -4987,7 +5006,7 @@ fn collapse_nullable_any_of(v: &mut Value) {
             };
 
             if let Some(Value::Object(non_null)) = replacement {
-                map.remove("anyOf");
+                map.shift_remove("anyOf");
                 for (key, value) in non_null {
                     map.entry(key).or_insert(value);
                 }
@@ -5022,7 +5041,7 @@ fn collapse_single_ref_all_of(v: &mut Value) {
             };
 
             if let Some(ref_value) = ref_value.filter(|_| map.len() == 1) {
-                map.remove("allOf");
+                map.shift_remove("allOf");
                 map.entry("$ref".to_string()).or_insert(ref_value);
             }
         }
@@ -5185,6 +5204,28 @@ mod tests {
                 "merged OpenAPI missing schema {schema}"
             );
         }
+    }
+
+    /// The document describes the running build, and every model kind the
+    /// status endpoint answers with.
+    #[test]
+    fn openapi_names_the_build_and_every_model_kind() {
+        use crate::models_status_handler::ModelKind;
+
+        let doc: serde_json::Value = serde_json::from_str(super::merged_openapi()).unwrap();
+        assert_eq!(
+            doc["info"]["version"],
+            aisix_core::version::BUILD_VERSION.as_str()
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["ModelKind"]["enum"],
+            serde_json::json!([
+                ModelKind::Direct,
+                ModelKind::Routing,
+                ModelKind::Ensemble,
+                ModelKind::Semantic
+            ])
+        );
     }
 
     #[tokio::test]
@@ -5570,7 +5611,7 @@ mod tests {
 
         assert_eq!(
             schemas["HealthResponse"]["properties"]["status"]["description"],
-            "Aggregate health summary derived from per-model health and config freshness. `ok` = all models healthy and config fresh; `degraded` = at least one model degraded or the config watch is stale/not yet applied; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail."
+            "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, no configuration applied yet, or the configuration source not answering; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail."
         );
         assert_eq!(
             variant_by_kind(&schemas["ObservabilityExporter"], "otlp_http")["properties"]
@@ -5580,7 +5621,7 @@ mod tests {
         );
         assert_eq!(
             schemas["CooldownConfig"]["properties"]["trigger_statuses"]["default"],
-            serde_json::json!([401, 408, 429, 500, 502, 503, 504]),
+            serde_json::json!([401, 408, 429, 500, 502, 503, 504, 529]),
             "runtime default cooldown trigger statuses should be visible in OpenAPI"
         );
         // Cooldown is opt-in (AISIX-Cloud#1499): the reference must not
